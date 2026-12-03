@@ -5,7 +5,7 @@
 #include <winioctl.h>
 #include <aclapi.h>
 #include <stdio.h>
-#include "wire.h"
+#include "client.h"
 static int usage(void)
 {
     fputs("Usage: wzc2k [--interface {GUID}] list|scan|status|disconnect|forget\n"
@@ -45,38 +45,6 @@ static BOOL password(struct w2_command_msg *m)
     SecureZeroMemory(buf, sizeof(buf));
     return ok;
 }
-static BOOL trusted(HANDLE pipe)
-{
-    PSID owner;
-    PSECURITY_DESCRIPTOR sd = NULL;
-    SID_IDENTIFIER_AUTHORITY nt = SECURITY_NT_AUTHORITY;
-    PSID system;
-    if (!AllocateAndInitializeSid(&nt, 1, SECURITY_LOCAL_SYSTEM_RID, 0, 0, 0, 0, 0, 0, 0, &system))
-        return FALSE;
-    DWORD e = GetSecurityInfo(pipe, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION, &owner, NULL, NULL, NULL, &sd);
-    BOOL ok = !e && owner && EqualSid(owner, system);
-    if (sd)
-        LocalFree(sd);
-    FreeSid(system);
-    return ok;
-}
-static HANDLE open_service_pipe(const WCHAR *name)
-{
-    DWORD start = GetTickCount();
-    for (;;) {
-        HANDLE pipe = CreateFileW(name, GENERIC_READ | GENERIC_WRITE | READ_CONTROL, 0, NULL, OPEN_EXISTING,
-                                  SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, NULL);
-        if (pipe != INVALID_HANDLE_VALUE || GetLastError() != ERROR_PIPE_BUSY)
-            return pipe;
-        DWORD elapsed = GetTickCount() - start;
-        if (elapsed >= 10000) {
-            SetLastError(ERROR_SEM_TIMEOUT);
-            return INVALID_HANDLE_VALUE;
-        }
-        if (!WaitNamedPipeW(name, 10000 - elapsed))
-            return INVALID_HANDLE_VALUE;
-    }
-}
 int wmain(int argc, WCHAR **argv)
 {
     static const WCHAR *commands[] = {L"list", L"scan", L"connect", L"status", L"disconnect", L"forget"};
@@ -106,34 +74,16 @@ int wmain(int argc, WCHAR **argv)
             return 1;
         }
     }
-    HANDLE pipe = open_service_pipe(W2_PIPE);
-    if (pipe == INVALID_HANDLE_VALUE) {
-        DWORD error = GetLastError();
-        SecureZeroMemory(&m, sizeof(m));
-        fprintf(stderr, "Cannot open the local wzc2k service (error %lu).\n", error);
+    struct w2_reply r;
+    DWORD err = w2_exchange(&m, sizeof(m), &r);
+    if (!err) {
+        r.text[sizeof(r.text) - 1] = 0;
+        fputs(r.text, stdout);
+        err = r.error;
+    } else {
+        fprintf(stderr, "Cannot communicate with the local wzc2k service (error %lu).\n", err);
         return 1;
     }
-    DWORD mode = PIPE_READMODE_MESSAGE, n, err = 0;
-    struct w2_reply r;
-    if (!trusted(pipe))
-        err = ERROR_ACCESS_DENIED;
-    else if (!SetNamedPipeHandleState(pipe, &mode, NULL, NULL))
-        err = GetLastError();
-    else if (!WriteFile(pipe, &m, sizeof(m), &n, NULL) || n != sizeof(m))
-        err = ERROR_WRITE_FAULT;
-    SecureZeroMemory(&m, sizeof(m));
-    if (!err) {
-        if (!ReadFile(pipe, &r, sizeof(r), &n, NULL) || n != sizeof(r))
-            err = ERROR_READ_FAULT;
-        else {
-            BYTE ack = 1;
-            WriteFile(pipe, &ack, 1, &n, NULL);
-            r.text[sizeof(r.text) - 1] = 0;
-            fputs(r.text, stdout);
-            err = r.error;
-        }
-    }
-    CloseHandle(pipe);
     if (err)
         fprintf(stderr, "wzc2k error %lu\n", err);
     return err ? 1 : 0;

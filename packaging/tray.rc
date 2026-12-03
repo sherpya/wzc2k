@@ -1,0 +1,194 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#pragma code_page(65001)
+#include <windows.h>
+#include <commctrl.h>
+#include "trayres.h"
+LANGUAGE LANG_NEUTRAL, SUBLANG_NEUTRAL
+IDI_WIRELESS ICON "wireless.ico"
+IDI_IDLE ICON "idle.ico"
+IDI_BUSY ICON "busy.ico"
+IDI_WIFI_ERROR ICON "error.ico"
+IDI_SIGNAL1 ICON "signal1.ico"
+IDI_SIGNAL2 ICON "signal2.ico"
+IDI_SIGNAL3 ICON "signal3.ico"
+IDI_SIGNAL4 ICON "signal4.ico"
+
+160 ICON "idle-256.ico"
+161 ICON "busy-256.ico"
+162 ICON "error-256.ico"
+163 ICON "signal1-256.ico"
+164 ICON "signal2-256.ico"
+165 ICON "signal3-256.ico"
+166 ICON "signal4-256.ico"
+
+IDD_NETWORKS DIALOGEX 0, 0, 310, 194
+STYLE DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
+CAPTION "wzc2k"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    LTEXT "", IDC_ADAPTER_LABEL, 7, 9, 41, 10
+    COMBOBOX IDC_ADAPTER, 49, 6, 254, 88, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    CONTROL "", IDC_NETWORKS, "SysListView32", LVS_SHAREIMAGELISTS | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_BORDER | WS_TABSTOP, 7, 25, 296, 101
+    LTEXT "", IDC_STATE, 7, 131, 296, 11, SS_NOPREFIX
+    LTEXT "", IDC_HINT, 7, 145, 296, 20, SS_NOPREFIX
+    PUSHBUTTON "", IDC_REFRESH, 7, 173, 52, 14
+    PUSHBUTTON "", IDC_STATUS, 62, 173, 51, 14
+    PUSHBUTTON "", IDC_DISCONNECT, 119, 173, 67, 14
+    DEFPUSHBUTTON "", IDC_CONNECT, 189, 173, 57, 14
+    PUSHBUTTON "", IDCANCEL, 249, 173, 54, 14
+END
+IDD_STATUS DIALOGEX 0, 0, 264, 133
+STYLE DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "wzc2k"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    GROUPBOX "", -1, 7, 3, 250, 103
+    LTEXT "", IDC_STATE, 15, 13, 234, 10, SS_NOPREFIX | SS_ENDELLIPSIS
+    LTEXT "", S_RADIO, 15, 30, 71, 9
+    LTEXT "", IDC_RADIO, 87, 30, 162, 9
+    LTEXT "WPA2", -1, 15, 42, 71, 9
+    LTEXT "", IDC_WPA2, 87, 42, 162, 9
+    LTEXT "IPv4", -1, 15, 54, 71, 9
+    LTEXT "", IDC_ADDRESS, 87, 54, 162, 9
+    LTEXT "", S_SAVED, 15, 66, 71, 9
+    LTEXT "", IDC_PROFILE, 87, 66, 162, 9, SS_NOPREFIX | SS_ENDELLIPSIS
+    LTEXT "", S_ERROR, 15, 78, 71, 9
+    LTEXT "", IDC_LAST_ERROR, 87, 78, 162, 9
+    LTEXT "", S_ADAPTER, 15, 90, 71, 9
+    LTEXT "", IDC_ADAPTER, 87, 90, 162, 9, SS_NOPREFIX | SS_ENDELLIPSIS
+    PUSHBUTTON "", IDD_NETWORKS, 7, 112, 121, 14
+    DEFPUSHBUTTON "", IDCANCEL, 207, 112, 50, 14
+END
+IDD_KEY DIALOGEX 0, 0, 224, 82
+STYLE DS_SETFONT | DS_CENTER | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "wzc2k"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    LTEXT "", IDC_SSID, 7, 7, 210, 14, SS_NOPREFIX
+    LTEXT "", IDC_KEY_LABEL, 7, 28, 62, 10
+    EDITTEXT IDC_KEY, 70, 25, 147, 14, ES_PASSWORD | ES_AUTOHSCROLL
+    DEFPUSHBUTTON "", IDOK, 101, 61, 58, 14
+    PUSHBUTTON "", IDCANCEL, 162, 61, 55, 14
+END
+
+LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
+STRINGTABLE
+BEGIN
+    S_TITLE "Wireless Networks"
+    S_ADAPTER "&Adapter:"
+    S_NAME "Network name"
+    S_SIGNAL "Signal"
+    S_SECURITY "Security"
+    S_REFRESH "&Refresh"
+    S_CONNECT "&Connect"
+    S_DISCONNECT "&Disconnect"
+    S_FORGET "&Forget network"
+    S_CLOSE "C&lose"
+    S_CANCEL "Cancel"
+    S_KEY "Network &key:"
+    S_KEY_TITLE "Connect to wireless network"
+    S_KEY_INVALID "Enter 8 to 63 printable ASCII characters."
+    S_IDLE "Disconnected"
+    S_SEARCH "Searching for network"
+    S_JOIN "Associating"
+    S_AUTH "Authenticating"
+    S_IP "Acquiring IP address"
+    S_ONLINE "Connected"
+    S_RETRY "Waiting to reconnect"
+    S_NONE "No wireless adapter"
+    S_SERVICE "Wireless service unavailable"
+    S_SCANNING "Scanning for wireless networks…"
+    S_EMPTY "No networks found."
+    S_NEW "Wireless networks available"
+    S_CLICK "Click here to choose a network."
+    S_PERSONAL "WPA2-Personal (AES)"
+    S_PROTECTED "Other security"
+    S_OPEN "Open"
+    S_HIDDEN "(Hidden network)"
+    S_STATUS "&Status"
+    S_EXIT "E&xit"
+    S_ADMIN "An administrator can change the wireless connection."
+    S_UNSUPPORTED "This driver does not advertise WPA2-Personal/AES."
+    S_REMOVE "Forget the saved network for this adapter?"
+    S_ERROR "Error"
+    S_KEY_FAIL "WPA2 authentication failed. Check the network key."
+    S_LOADING "Reading wireless status…"
+    S_PROFILE_ERROR "Could not access the saved profile"
+    S_SAVED "Saved network"
+    S_NO_PROFILE "No saved network"
+    S_READ_PROFILE "Reading saved profile"
+    S_RADIO "Radio associated"
+    S_YES "Yes"
+    S_NO "No"
+    S_STRENGTH "Signal (dBm)"
+    S_UNAVAILABLE "Unavailable"
+    S_LANGUAGE "&Language"
+    S_SYSTEM_LANG "System default"
+    S_ICONS "Tray &icons"
+    S_CLASSIC "Classic (16 colors)"
+    S_EXTENDED "Extended (256 colors)"
+    S_STATUS_TITLE "Wireless Connection Status"
+    S_VIEW_NETWORKS "View wireless &networks"
+    S_AUTHENTICATED "Authenticated"
+END
+
+LANGUAGE LANG_ITALIAN, SUBLANG_ITALIAN
+STRINGTABLE
+BEGIN
+    S_TITLE "Reti senza fili"
+    S_ADAPTER "&Scheda:"
+    S_NAME "Nome rete"
+    S_SIGNAL "Segnale"
+    S_SECURITY "Protezione"
+    S_REFRESH "&Aggiorna"
+    S_CONNECT "&Connetti"
+    S_DISCONNECT "&Disconnetti"
+    S_FORGET "Di&mentica rete"
+    S_CLOSE "C&hiudi"
+    S_CANCEL "Annulla"
+    S_KEY "C&hiave di rete:"
+    S_KEY_TITLE "Connessione alla rete senza fili"
+    S_KEY_INVALID "Inserire da 8 a 63 caratteri ASCII stampabili."
+    S_IDLE "Disconnesso"
+    S_SEARCH "Ricerca della rete"
+    S_JOIN "Associazione in corso"
+    S_AUTH "Autenticazione in corso"
+    S_IP "Acquisizione indirizzo IP"
+    S_ONLINE "Connesso"
+    S_RETRY "In attesa di riconnessione"
+    S_NONE "Nessuna scheda wireless"
+    S_SERVICE "Servizio wireless non disponibile"
+    S_SCANNING "Ricerca delle reti senza fili…"
+    S_EMPTY "Nessuna rete trovata."
+    S_NEW "Reti senza fili disponibili"
+    S_CLICK "Fare clic qui per scegliere una rete."
+    S_PERSONAL "WPA2-Personal (AES)"
+    S_PROTECTED "Altra protezione"
+    S_OPEN "Aperta"
+    S_HIDDEN "(Rete nascosta)"
+    S_STATUS "&Stato"
+    S_EXIT "&Esci"
+    S_ADMIN "Solo un amministratore può modificare la connessione."
+    S_UNSUPPORTED "Il driver non dichiara il supporto per WPA2-Personal/AES."
+    S_REMOVE "Dimenticare la rete salvata per questa scheda?"
+    S_ERROR "Errore"
+    S_KEY_FAIL "Autenticazione WPA2 fallita. Verificare la chiave di rete."
+    S_LOADING "Lettura dello stato wireless…"
+    S_PROFILE_ERROR "Impossibile accedere al profilo salvato"
+    S_SAVED "Rete salvata"
+    S_NO_PROFILE "Nessuna rete salvata"
+    S_READ_PROFILE "Lettura del profilo salvato"
+    S_RADIO "Radio associata"
+    S_YES "Sì"
+    S_NO "No"
+    S_STRENGTH "Segnale (dBm)"
+    S_UNAVAILABLE "Non disponibile"
+    S_LANGUAGE "&Lingua"
+    S_SYSTEM_LANG "Lingua di sistema"
+    S_ICONS "&Icone area di notifica"
+    S_CLASSIC "Classiche (16 colori)"
+    S_EXTENDED "Estese (256 colori)"
+    S_STATUS_TITLE "Stato della connessione senza fili"
+    S_VIEW_NETWORKS "Visualizza &reti senza fili"
+    S_AUTHENTICATED "Autenticato"
+END

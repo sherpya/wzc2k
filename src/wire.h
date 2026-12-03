@@ -4,6 +4,7 @@
 #pragma once
 #define W2_DEVICE L"\\\\.\\Wzc2kIo"
 #define W2_PIPE L"\\\\.\\pipe\\wzc2k-v1"
+#define W2_VIEW_PIPE L"\\\\.\\pipe\\wzc2k-view-v1"
 #define W2_IOCTL CTL_CODE(FILE_DEVICE_NETWORK, 0x801, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 #define W2_MAX_FRAME 1514
 #define W2_MAX_OID 65536
@@ -39,13 +40,58 @@ struct w2_adapter {
 struct w2_media {
     ULONG connected, generation;
 };
-enum w2_command { CMD_LIST, CMD_SCAN, CMD_CONNECT, CMD_STATUS, CMD_DISCONNECT, CMD_FORGET };
+enum w2_command {
+    CMD_LIST,
+    CMD_SCAN,
+    CMD_CONNECT,
+    CMD_STATUS,
+    CMD_DISCONNECT,
+    CMD_FORGET,
+    CMD_SNAPSHOT,
+    CMD_NETWORKS,
+    CMD_RESUME
+};
 struct w2_command_msg {
     ULONG version, command;
     WCHAR guid[39];
     UCHAR ssid_len, ssid[32], password_len, password[64];
 };
+/* The tray checks the binding serial too: a dialog may outlive its USB device. */
+struct w2_gui_request {
+    struct w2_command_msg message;
+    ULONG binding;
+};
+enum phase { IDLE, SEARCH, JOIN, HANDSHAKE, ONLINE, RETRY };
+#define W2_STATIONS 16
+#define W2_NETWORKS 128
+enum w2_security { W2_OPEN_NETWORK, W2_OTHER_SECURITY, W2_PERSONAL };
+struct w2_status {
+    struct w2_adapter adapter;
+    ULONG phase, error, profile_error, failed_phase;
+    LONG rssi;
+    UCHAR saved, loading, ssid_len, ssid[32], unsupported, radio;
+    char address[16], description[132];
+};
+struct w2_snapshot {
+    ULONG count;
+    struct w2_status stations[W2_STATIONS];
+};
+struct w2_network {
+    LONG rssi;
+    UCHAR security, length, ssid[32];
+};
+struct w2_networks {
+    ULONG count;
+    struct w2_network items[W2_NETWORKS];
+};
 struct w2_reply {
     ULONG error;
-    char text[8192];
+    union {
+        char text[8192];
+        struct w2_snapshot snapshot;
+        struct w2_networks networks;
+    };
 };
+
+/* Keep the version 1 command-line reply ABI. */
+typedef char w2_reply_size_check[sizeof(struct w2_reply) == 8196 ? 1 : -1];

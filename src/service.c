@@ -47,51 +47,120 @@ static DWORD finish_io(HANDLE pipe, HANDLE stop, OVERLAPPED *op, BOOL immediate,
         stations_tick();
     }
 }
-static DWORD serve(HANDLE pipe, HANDLE stop)
+static void transaction(HANDLE pipe, HANDLE stop, OVERLAPPED *op, BOOL observe)
 {
-    OVERLAPPED op = {0};
-    op.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
-    if (!op.hEvent)
-        return GetLastError();
-    DWORD error = 0;
-    while (WaitForSingleObject(stop, 0) == WAIT_TIMEOUT) {
-        DWORD size = 0;
-        BOOL ok = ConnectNamedPipe(pipe, &op);
-        error = finish_io(pipe, stop, &op, ok, &size, INFINITE);
-        if (error && error != ERROR_PIPE_CONNECTED && error != ERROR_NO_DATA)
-            break;
-        if (error != ERROR_NO_DATA) {
-            struct w2_command_msg command = {0};
-            struct w2_reply reply = {0};
-            ok = ReadFile(pipe, &command, sizeof(command), &size, &op);
-            DWORD read_error = finish_io(pipe, stop, &op, ok, &size, 3000);
-            if (!read_error && size == sizeof(command))
-                stations_command(&command, &reply);
-            else
-                reply.error = ERROR_INVALID_DATA;
-            SecureZeroMemory(&command, sizeof(command));
-            if (!read_error) {
-                ok = WriteFile(pipe, &reply, sizeof(reply), &size, &op);
-                if (!finish_io(pipe, stop, &op, ok, &size, 3000) && size == sizeof(reply)) {
-                    /* The ACK means the client has consumed the reply, so disconnect can discard the pipe buffers. */
-                    BYTE ack;
-                    ok = ReadFile(pipe, &ack, 1, &size, &op);
-                    finish_io(pipe, stop, &op, ok, &size, 2000);
-                }
-            }
+    struct w2_gui_request command = {0};
+    struct w2_reply reply = {0};
+    DWORD size = 0;
+    BOOL ok = ReadFile(pipe, &command, sizeof(command), &size, op);
+    DWORD error = finish_io(pipe, stop, op, ok, &size, 3000);
+    if (!error) {
+        ULONG version = command.message.version;
+        if (!((version == 1 && size == sizeof(command.message)) || (version == 2 && size == sizeof(command))))
+            reply.error = ERROR_INVALID_DATA;
+        else if (observe &&
+                 (version != 2 || (command.message.command != CMD_SNAPSHOT && command.message.command != CMD_NETWORKS)))
+            reply.error = ERROR_ACCESS_DENIED;
+        else
+            stations_command_bound(&command.message, command.binding, &reply);
+    }
+    SecureZeroMemory(&command, sizeof(command));
+    if (error)
+        return;
+    ok = WriteFile(pipe, &reply, sizeof(reply), &size, op);
+    if (!finish_io(pipe, stop, op, ok, &size, 3000) && size == sizeof(reply)) {
+        BYTE ack;
+        ok = ReadFile(pipe, &ack, 1, &size, op);
+        finish_io(pipe, stop, op, ok, &size, 2000);
+    }
+}
+static DWORD listen_pipe(HANDLE pipe, OVERLAPPED *op, BOOL *waiting)
+{
+    ResetEvent(op->hEvent);
+    *waiting = FALSE;
+    if (!ConnectNamedPipe(pipe, op)) {
+        DWORD e = GetLastError();
+        if (e == ERROR_IO_PENDING) {
+            *waiting = TRUE;
+            return ERROR_SUCCESS;
         }
-        DisconnectNamedPipe(pipe);
-        error = 0;
+        if (e != ERROR_PIPE_CONNECTED && e != ERROR_NO_DATA)
+            return e;
+    }
+    SetEvent(op->hEvent);
+    return ERROR_SUCCESS;
+}
+/* The kernel checks the administrative endpoint's DACL. The observation endpoint
+ * only accepts the two named read operations, regardless of the caller's identity. */
+static DWORD serve(HANDLE control, HANDLE view, HANDLE stop)
+{
+    HANDLE pipes[] = {control, view}, events[] = {stop, NULL, NULL};
+    OVERLAPPED ops[2] = {0};
+    BOOL waiting[2] = {0};
+    DWORD error = ERROR_SUCCESS, size;
+    for (size_t i = 0; i < 2; ++i) {
+        events[i + 1] = ops[i].hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (!events[i + 1]) {
+            error = GetLastError();
+            break;
+        }
+        error = listen_pipe(pipes[i], ops + i, waiting + i);
+        if (error)
+            break;
+    }
+    while (!error) {
+        DWORD wait = WaitForMultipleObjects(3, events, FALSE, 40);
+        if (wait == WAIT_OBJECT_0)
+            break;
+        if (wait == WAIT_FAILED) {
+            error = GetLastError();
+            break;
+        }
+        if (wait != WAIT_TIMEOUT) {
+            unsigned i = wait - WAIT_OBJECT_0 - 1;
+            if (i >= 2) {
+                error = ERROR_INVALID_DATA;
+                break;
+            }
+            BOOL connected = !waiting[i] || GetOverlappedResult(pipes[i], ops + i, &size, FALSE);
+            waiting[i] = FALSE;
+            if (connected)
+                transaction(pipes[i], stop, ops + i, i == 1);
+            DisconnectNamedPipe(pipes[i]);
+            error = listen_pipe(pipes[i], ops + i, waiting + i);
+        }
         stations_tick();
     }
-    CloseHandle(op.hEvent);
-    return error == ERROR_OPERATION_ABORTED ? ERROR_SUCCESS : error;
+    for (size_t i = 0; i < 2; ++i) {
+        if (waiting[i]) {
+            CancelIo(pipes[i]);
+            GetOverlappedResult(pipes[i], ops + i, &size, TRUE);
+        }
+        if (events[i + 1])
+            CloseHandle(events[i + 1]);
+    }
+    return error;
+}
+static HANDLE endpoint(const WCHAR *name, const WCHAR *acl)
+{
+    PSECURITY_DESCRIPTOR sd = NULL;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(acl, SDDL_REVISION_1, &sd, NULL))
+        return INVALID_HANDLE_VALUE;
+    SECURITY_ATTRIBUTES sa = {sizeof(sa), sd, FALSE};
+    HANDLE p = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                                PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT, 1, sizeof(struct w2_reply),
+                                sizeof(struct w2_gui_request), 1000, &sa);
+    DWORD error = GetLastError();
+    LocalFree(sd);
+    if (p == INVALID_HANDLE_VALUE)
+        SetLastError(error);
+    return p;
 }
 static void WINAPI run(DWORD argc, LPWSTR *argv)
 {
     (void)argc;
     (void)argv;
-    PSECURITY_DESCRIPTOR sd = NULL;
+    HANDLE view = INVALID_HANDLE_VALUE;
     DWORD err = 0;
     state.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
     stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -106,26 +175,22 @@ static void WINAPI run(DWORD argc, LPWSTR *argv)
         return;
     }
     report(SERVICE_START_PENDING, 0);
-    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"O:SYD:(D;;GA;;;NU)(A;;GA;;;SY)(A;;GA;;;BA)",
-                                                              SDDL_REVISION_1, &sd, NULL)) {
-        err = GetLastError();
-        goto finish;
-    }
-    SECURITY_ATTRIBUTES sa = {sizeof(sa), sd, FALSE};
-    HANDLE pipe = CreateNamedPipeW(W2_PIPE, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
-                                   PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT, 1, sizeof(struct w2_reply),
-                                   sizeof(struct w2_command_msg), 1000, &sa);
-    LocalFree(sd);
-    if (pipe == INVALID_HANDLE_VALUE) {
+    HANDLE pipe = endpoint(W2_PIPE, L"O:SYD:(D;;GA;;;NU)(A;;GA;;;SY)(A;;GA;;;BA)");
+    if (pipe != INVALID_HANDLE_VALUE)
+        view = endpoint(W2_VIEW_PIPE, L"O:SYD:(D;;GA;;;NU)(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00120183;;;IU)");
+    if (view == INVALID_HANDLE_VALUE) {
         err = GetLastError();
         goto finish;
     }
     stations_start();
     report(SERVICE_RUNNING, 0);
-    err = serve(pipe, stop_event);
+    err = serve(pipe, view, stop_event);
     stations_stop();
-    CloseHandle(pipe);
 finish:
+    if (view != INVALID_HANDLE_VALUE)
+        CloseHandle(view);
+    if (pipe != INVALID_HANDLE_VALUE)
+        CloseHandle(pipe);
     report(SERVICE_STOPPED, err);
     CloseHandle(stop_event);
 }

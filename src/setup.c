@@ -218,18 +218,74 @@ static DWORD named_service(SC_HANDLE scm, const WCHAR *svc, BOOL install)
     CloseServiceHandle(s);
     return e;
 }
-static DWORD remove_install(SC_HANDLE scm, const struct original *o, const WCHAR *service, const WCHAR *cli,
-                            const WCHAR *inf)
+static DWORD tray_startup(const WCHAR *tray, BOOL install)
 {
-    DWORD e = named_service(scm, service, FALSE);
+    HKEY run;
+    DWORD e =
+        RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_SET_VALUE, &run);
+    if (e)
+        return !install && e == ERROR_FILE_NOT_FOUND ? ERROR_SUCCESS : e;
+    if (install) {
+        WCHAR command[MAX_PATH + 20];
+        swprintf(command, ARRAYSIZE(command), L"\"%ls\" /background", tray);
+        e = RegSetValueExW(run, L"Wzc2kTray", 0, REG_SZ, (const BYTE *)command, (wcslen(command) + 1) * sizeof(WCHAR));
+    } else {
+        e = RegDeleteValueW(run, L"Wzc2kTray");
+        if (e == ERROR_FILE_NOT_FOUND)
+            e = ERROR_SUCCESS;
+    }
+    RegCloseKey(run);
+    return e;
+}
+static DWORD close_tray(void)
+{
+    HWND window = FindWindowW(L"Wzc2kTrayHost", NULL);
+    if (!window)
+        return ERROR_SUCCESS;
+    DWORD pid;
+    GetWindowThreadProcessId(window, &pid);
+    HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    if (!process)
+        return GetLastError();
+    PostMessageW(window, WM_CLOSE, 0, 0);
+    DWORD wait = WaitForSingleObject(process, 5000);
+    CloseHandle(process);
+    return wait == WAIT_OBJECT_0 ? ERROR_SUCCESS : ERROR_BUSY;
+}
+static void launch_tray(const WCHAR *tray)
+{
+    USEROBJECTFLAGS flags;
+    DWORD used;
+    if (!GetUserObjectInformationW(GetProcessWindowStation(), UOI_FLAGS, &flags, sizeof(flags), &used) ||
+        !(flags.dwFlags & WSF_VISIBLE))
+        return;
+    STARTUPINFOW si = {.cb = sizeof(si)};
+    PROCESS_INFORMATION pi;
+    WCHAR command[MAX_PATH + 20];
+    swprintf(command, ARRAYSIZE(command), L"\"%ls\" /background", tray);
+    if (CreateProcessW(tray, command, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    } else {
+        fprintf(stderr, "Tray startup failed (error %lu). Run wzc2ktray.exe or sign in again.\n", GetLastError());
+    }
+}
+static DWORD remove_install(SC_HANDLE scm, const struct original *o, const WCHAR *service, const WCHAR *cli,
+                            const WCHAR *tray, const WCHAR *inf)
+{
+    DWORD e = tray_startup(tray, FALSE);
+    if (!e)
+        e = close_tray();
+    if (!e)
+        e = named_service(scm, service, FALSE);
     if (e)
         return e;
     DWORD restore = native_service(scm, o, TRUE);
     HRESULT hr = network(FALSE, inf);
     if (FAILED(hr))
         return hr;
-    const WCHAR *files[] = {service, cli};
-    for (size_t i = 0; i < 2; ++i)
+    const WCHAR *files[] = {service, cli, tray};
+    for (size_t i = 0; i < ARRAYSIZE(files); ++i)
         if (!DeleteFileW(files[i]) && GetLastError() != ERROR_FILE_NOT_FOUND)
             return GetLastError();
     if (restore)
@@ -239,7 +295,7 @@ static DWORD remove_install(SC_HANDLE scm, const struct original *o, const WCHAR
 }
 static DWORD setup(BOOL install)
 {
-    WCHAR dir[MAX_PATH], sys[MAX_PATH], inf[MAX_PATH], src[MAX_PATH], service[MAX_PATH], cli[MAX_PATH];
+    WCHAR dir[MAX_PATH], sys[MAX_PATH], inf[MAX_PATH], src[MAX_PATH], service[MAX_PATH], cli[MAX_PATH], tray[MAX_PATH];
     DWORD n = GetModuleFileNameW(NULL, dir, MAX_PATH);
     if (!n || n >= MAX_PATH)
         return ERROR_BAD_PATHNAME;
@@ -249,7 +305,7 @@ static DWORD setup(BOOL install)
     *slash = 0;
     n = GetSystemDirectoryW(sys, MAX_PATH);
     if (!n || n >= MAX_PATH || path(inf, dir, L"wzc2kio.inf") || path(service, sys, L"wzc2ksvc.exe") ||
-        path(cli, sys, L"wzc2k.exe"))
+        path(cli, sys, L"wzc2k.exe") || path(tray, sys, L"wzc2ktray.exe"))
         return ERROR_BAD_PATHNAME;
     SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_ALL_ACCESS);
     if (!scm)
@@ -276,7 +332,7 @@ static DWORD setup(BOOL install)
             goto done;
         }
         if (GetFileAttributesW(service) != INVALID_FILE_ATTRIBUTES ||
-            GetFileAttributesW(cli) != INVALID_FILE_ATTRIBUTES) {
+            GetFileAttributesW(cli) != INVALID_FILE_ATTRIBUTES || GetFileAttributesW(tray) != INVALID_FILE_ATTRIBUTES) {
             e = ERROR_FILE_EXISTS;
             goto done;
         }
@@ -297,10 +353,12 @@ static DWORD setup(BOOL install)
     if (e)
         goto done;
     if (!install) {
-        e = remove_install(scm, &o, service, cli, inf);
+        e = remove_install(scm, &o, service, cli, tray, inf);
         goto done;
     }
     if (!fresh) {
+        if ((e = close_tray()))
+            goto done;
         SC_HANDLE previous = OpenServiceW(scm, L"Wzc2k", SERVICE_STOP | SERVICE_QUERY_STATUS);
         if (previous) {
             e = stop(previous);
@@ -312,13 +370,14 @@ static DWORD setup(BOOL install)
             goto done;
         }
     }
-    puts("Installing the local service and console binaries.");
-    for (int i = 0; i < 2; ++i) {
-        e = path(src, dir, i ? L"wzc2k.exe" : L"wzc2ksvc.exe");
+    puts("Installing the wireless service, console and tray application.");
+    const WCHAR *destinations[] = {service, cli, tray};
+    for (size_t i = 0; i < ARRAYSIZE(destinations); ++i) {
+        const WCHAR *destination = destinations[i];
+        e = path(src, dir, wcsrchr(destination, L'\\') + 1);
         if (e)
             goto rollback;
-        if (!CopyFileW(src, i ? cli : service, FALSE) ||
-            !SetFileAttributesW(i ? cli : service, FILE_ATTRIBUTE_NORMAL)) {
+        if (!CopyFileW(src, destination, FALSE) || !SetFileAttributesW(destination, FILE_ATTRIBUTE_NORMAL)) {
             e = GetLastError();
             goto rollback;
         }
@@ -332,10 +391,13 @@ static DWORD setup(BOOL install)
     puts("Switching the connection manager.");
     if ((e = native_service(scm, &o, FALSE)) || (e = named_service(scm, service, TRUE)))
         goto rollback;
+    if ((e = tray_startup(tray, TRUE)))
+        goto rollback;
+    launch_tray(tray);
     goto done;
 rollback:
     if (fresh) {
-        DWORD undo = remove_install(scm, &o, service, cli, inf);
+        DWORD undo = remove_install(scm, &o, service, cli, tray, inf);
         if (undo)
             fprintf(stderr, "Rollback needs a retry: 0x%08lx. Run uninstall.\n", undo);
     }

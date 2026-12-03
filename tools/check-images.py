@@ -12,7 +12,7 @@ allowed = set(Path(__file__).with_name("sp4-imports.txt").read_text().splitlines
 for path in map(Path, sys.argv[1:]):
     with pefile.PE(str(path)) as pe:
         opt = pe.OPTIONAL_HEADER
-        expected = 1 if path.suffix == ".sys" else 3
+        expected = 1 if path.suffix == ".sys" else 2 if path.name == "wzc2ktray.exe" else 3
         if (
             pe.FILE_HEADER.Machine != 0x14C
             or opt.Magic != 0x10B

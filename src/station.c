@@ -11,9 +11,9 @@
 #include "rsna_supplicant.h"
 #include "rsna_eapol.h"
 
-#define MAX_STATIONS 16
+#define MAX_STATIONS W2_STATIONS
 #define PROFILE_KEY L"SOFTWARE\\wzc2k\\Profiles"
-enum phase { IDLE, SEARCH, JOIN, HANDSHAKE, ONLINE, RETRY };
+
 static const char *phases[] = {"idle",           "scanning",      "associating",
                                "authenticating", "authenticated", "waiting to retry"};
 struct profile {
@@ -26,13 +26,16 @@ struct station {
     struct profile profile;
     WCHAR profile_id[17];
     RSNA_CTX rsna;
-    enum phase phase;
+    enum phase phase, failed_phase;
     DWORD since, generation, group_serial, error, profile_error;
     DWORD random_error;
     RSNA_STATUS rsna_error;
     const char *rejected_message;
     BOOL seen, want, saved, radio, installed, pairwise_active, load_pending;
     DWORD profile_attempt;
+    BOOL unsupported, scan_requested;
+    DWORD gui_scan;
+    LONG rssi;
     ULONG group_mask;
     BYTE local[6], ap[6];
 };
@@ -249,7 +252,27 @@ static void display_ssid(const BYTE *ssid, ULONG n, char out[129])
     }
     out[at] = 0;
 }
-static DWORD networks(struct station *s, struct w2_reply *r)
+static void collect_network(struct w2_networks *list, const NDIS_WLAN_BSSID_EX *e, BOOL personal)
+{
+    BYTE security = personal ? W2_PERSONAL : e->Privacy ? W2_OTHER_SECURITY : W2_OPEN_NETWORK;
+    for (ULONG i = 0; i < list->count; ++i) {
+        struct w2_network *item = &list->items[i];
+        if (item->security == security && item->length == e->Ssid.SsidLength &&
+            !memcmp(item->ssid, e->Ssid.Ssid, item->length)) {
+            if (item->rssi < e->Rssi)
+                item->rssi = e->Rssi;
+            return;
+        }
+    }
+    if (list->count < W2_NETWORKS) {
+        struct w2_network *item = &list->items[list->count++];
+        item->length = e->Ssid.SsidLength;
+        memcpy(item->ssid, e->Ssid.Ssid, item->length);
+        item->security = security;
+        item->rssi = e->Rssi;
+    }
+}
+static DWORD networks(struct station *s, struct w2_reply *r, struct w2_networks *list)
 {
     DWORD size, err = query(s, OID_802_11_BSSID_LIST, scratch.bytes, sizeof(scratch.bytes), &size);
     if (err)
@@ -268,7 +291,11 @@ static DWORD networks(struct station *s, struct w2_reply *r)
             e->IELength > e->Length - header || e->IELength < sizeof(NDIS_802_11_FIXED_IEs))
             return ERROR_INVALID_DATA;
         const BYTE *rsn = find_rsn(e->IEs + sizeof(NDIS_802_11_FIXED_IEs), e->IELength - sizeof(NDIS_802_11_FIXED_IEs));
-        if (r) {
+        if (s->radio && !memcmp(s->ap, e->MacAddress, sizeof(s->ap)))
+            s->rssi = e->Rssi;
+        if (list)
+            collect_network(list, e, rsn != NULL);
+        else if (r) {
             char name[129];
             display_ssid(e->Ssid.Ssid, e->Ssid.SsidLength, name);
             append(r, "%02X:%02X:%02X:%02X:%02X:%02X  %4ld dBm  %s  %s\n", e->MacAddress[0], e->MacAddress[1],
@@ -281,13 +308,14 @@ static DWORD networks(struct station *s, struct w2_reply *r)
                    !memcmp(e->Ssid.Ssid, s->profile.ssid.Ssid, e->Ssid.SsidLength)) {
             memcpy(s->ap, e->MacAddress, 6);
             strongest = e->Rssi;
+            s->rssi = strongest;
             found = TRUE;
         }
         pos += e->Length;
     }
     if (r && !entries)
         append(r, "No networks found.\n");
-    return r || found ? 0 : ERROR_NOT_FOUND;
+    return r || list || found ? 0 : ERROR_NOT_FOUND;
 }
 static void change(struct station *s, enum phase phase)
 {
@@ -328,6 +356,7 @@ static DWORD leave(struct station *s)
 static void fail(struct station *s, DWORD err)
 {
     s->error = err;
+    s->failed_phase = s->phase;
     if (err == ERROR_LOGON_FAILURE && !s->saved)
         s->want = FALSE;
     leave(s);
@@ -335,7 +364,7 @@ static void fail(struct station *s, DWORD err)
 }
 static DWORD associate(struct station *s)
 {
-    DWORD err = networks(s, NULL);
+    DWORD err = networks(s, NULL, NULL);
     if (err)
         return err;
     if ((err = number(s, OID_802_11_INFRASTRUCTURE_MODE, Ndis802_11Infrastructure)) ||
@@ -523,6 +552,23 @@ static void tick(struct station *s)
         break;
     }
 }
+static BOOL lacks_wpa2(struct station *s)
+{
+    DWORD n = 0;
+    const NDIS_802_11_CAPABILITY *cap = (const void *)scratch.bytes;
+    ULONG base = offsetof(NDIS_802_11_CAPABILITY, AuthenticationEncryptionSupported);
+    if (query(s, OID_802_11_CAPABILITY, scratch.bytes, sizeof(scratch.bytes), &n) || n < base || cap->Version != 2 ||
+        cap->Length < base || cap->Length > n ||
+        cap->NoOfAuthEncryptPairsSupported > (cap->Length - base) / sizeof(cap->AuthenticationEncryptionSupported[0]))
+        return FALSE; /* Older drivers may omit this optional OID. */
+    for (ULONG i = 0; i < cap->NoOfAuthEncryptPairsSupported; ++i) {
+        const NDIS_802_11_AUTHENTICATION_ENCRYPTION *p = &cap->AuthenticationEncryptionSupported[i];
+        if (p->AuthModeSupported == Ndis802_11AuthModeWPA2PSK &&
+            p->EncryptStatusSupported == Ndis802_11Encryption3Enabled)
+            return FALSE;
+    }
+    return TRUE;
+}
 static void discover(void)
 {
     if (device == INVALID_HANDLE_VALUE) {
@@ -560,6 +606,7 @@ static void discover(void)
             continue;
         if (!s->adapter.id) {
             s->adapter = a;
+            s->unsupported = lacks_wpa2(s);
             s->load_pending = TRUE;
         }
         if (s->load_pending && (!s->profile_error || GetTickCount() - s->profile_attempt >= 5000)) {
@@ -647,9 +694,51 @@ static void show_bind_history(struct w2_reply *r)
                b->step < ARRAYSIZE(steps) ? steps[b->step] : "unknown step", b->status);
     }
 }
-void stations_command(const struct w2_command_msg *c, struct w2_reply *r)
+static void snapshot(struct w2_snapshot *out)
 {
-    if (c->version != 1 || c->guid[38] || c->command > CMD_FORGET) {
+    ULONG n = 0;
+    IP_ADAPTER_INFO *list = NULL;
+    if (GetAdaptersInfo(NULL, &n) == ERROR_BUFFER_OVERFLOW) {
+        list = malloc(n);
+        if (list && GetAdaptersInfo(list, &n)) {
+            free(list);
+            list = NULL;
+        }
+    }
+    for (size_t i = 0; i < MAX_STATIONS; ++i) {
+        const struct station *s = &stations[i];
+        if (!s->adapter.id)
+            continue;
+        struct w2_status *row = &out->stations[out->count++];
+        row->adapter = s->adapter;
+        row->phase = s->phase;
+        row->rssi = s->rssi;
+        row->error = s->error;
+        row->radio = s->radio;
+        row->failed_phase = s->failed_phase;
+        row->profile_error = s->profile_error;
+        row->saved = s->saved;
+        row->loading = s->load_pending;
+        row->unsupported = s->unsupported;
+        row->ssid_len = s->profile.ssid.SsidLength;
+        memcpy(row->ssid, s->profile.ssid.Ssid, row->ssid_len);
+        char guid[40];
+        WideCharToMultiByte(CP_ACP, 0, s->adapter.guid, -1, guid, sizeof(guid), NULL, NULL);
+        for (const IP_ADAPTER_INFO *p = list; p; p = p->Next) {
+            if (!_stricmp(p->AdapterName, guid)) {
+                snprintf(row->address, sizeof(row->address), "%s", p->IpAddressList.IpAddress.String);
+                snprintf(row->description, sizeof(row->description), "%.*s", (int)sizeof(row->description) - 1,
+                         p->Description);
+                break;
+            }
+        }
+    }
+    free(list);
+}
+void stations_command_bound(const struct w2_command_msg *c, ULONG binding, struct w2_reply *r)
+{
+    if (c->guid[38] || (c->version != 1 && c->version != 2) ||
+        c->command > (c->version == 1 ? CMD_FORGET : CMD_RESUME)) {
         r->error = ERROR_INVALID_PARAMETER;
         return;
     }
@@ -659,6 +748,10 @@ void stations_command(const struct w2_command_msg *c, struct w2_reply *r)
         append(r, "%s (error %lu).\n",
                device == INVALID_HANDLE_VALUE ? "Cannot access Wzc2kIo" : "Cannot enumerate Wzc2kIo interfaces",
                discovery_error);
+        return;
+    }
+    if (c->command == CMD_SNAPSHOT) {
+        snapshot(&r->snapshot);
         return;
     }
     struct station *s = NULL;
@@ -688,6 +781,10 @@ void stations_command(const struct w2_command_msg *c, struct w2_reply *r)
                         : "Wireless interface unavailable. Run wzc2k list for binding details.\n");
         return;
     }
+    if (c->version == 2 && (!c->guid[0] || binding != s->adapter.id)) {
+        r->error = ERROR_DEVICE_NOT_CONNECTED;
+        return;
+    }
     switch (c->command) {
     case CMD_STATUS:
         tick(s);
@@ -709,18 +806,38 @@ void stations_command(const struct w2_command_msg *c, struct w2_reply *r)
         }
         ip_status(s, r);
         break;
+    case CMD_NETWORKS:
     case CMD_SCAN: {
         ULONG original_id = s->adapter.id;
+        if (c->command == CMD_NETWORKS && s->scan_requested && GetTickCount() - s->gui_scan < 5000) {
+            r->error = networks(s, NULL, &r->networks);
+            break;
+        }
         r->error = scan(s);
         if (r->error)
             break;
+        s->scan_requested = TRUE;
+        s->gui_scan = GetTickCount();
         for (int i = 0; i < 30; ++i) {
             Sleep(100);
             stations_tick();
         }
-        r->error = s->adapter.id == original_id ? networks(s, r) : ERROR_DEVICE_NOT_CONNECTED;
+        r->error = s->adapter.id == original_id ? networks(s, c->command == CMD_SCAN ? r : NULL,
+                                                           c->command == CMD_NETWORKS ? &r->networks : NULL)
+                                                : ERROR_DEVICE_NOT_CONNECTED;
         break;
     }
+    case CMD_RESUME:
+        if (!s->saved || c->ssid_len != s->profile.ssid.SsidLength ||
+            memcmp(c->ssid, s->profile.ssid.Ssid, c->ssid_len)) {
+            r->error = ERROR_NOT_FOUND;
+            break;
+        }
+        s->want = TRUE;
+        fail(s, 0);
+        s->since -= 5000;
+        tick(s);
+        break;
     case CMD_CONNECT:
         if (!provider || !c->ssid_len || c->ssid_len > 32 || c->password_len < 8 || c->password_len > 63) {
             r->error = ERROR_INVALID_PARAMETER;

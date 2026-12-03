@@ -65,6 +65,10 @@ static BOOL WINAPI transport(HANDLE device_handle, DWORD code, LPVOID input, DWO
         memcpy(output, &history, sizeof(history));
         *used = sizeof(history);
     } else if (r->operation == W2_QUERY) {
+        if (r->oid == OID_802_11_CAPABILITY) {
+            SetLastError(ERROR_NOT_SUPPORTED);
+            return FALSE;
+        }
         if (r->oid == OID_802_11_ASSOCIATION_INFORMATION) {
             NDIS_802_11_ASSOCIATION_INFORMATION info = {
                 .Length = sizeof(info), .RequestIELength = sizeof(rsn), .OffsetRequestIEs = sizeof(info)};
@@ -177,6 +181,15 @@ static void reconnect_test(void)
     assert(!memcmp(&stations[0].profile, &original, sizeof(original)));
     stations_tick();
     assert(stations[0].phase == SEARCH && scans == 1);
+    struct w2_command_msg view = {.version = 2, .command = CMD_SNAPSHOT};
+    struct w2_reply reply = {0};
+    stations_command_bound(&view, 0, &reply);
+    assert(!reply.error && reply.snapshot.count == 1 && reply.snapshot.stations[0].adapter.id == 4);
+    assert(reply.snapshot.stations[0].saved && !memcmp(reply.snapshot.stations[0].ssid, "Test", 4));
+    wcscpy(view.guid, b);
+    view.command = CMD_FORGET;
+    stations_command_bound(&view, 3, &reply);
+    assert(reply.error == ERROR_DEVICE_NOT_CONNECTED && stations[0].saved);
     assert(!profiles(stations, PROFILE_SAVE));
     /* Forget must prevent another historical GUID from reviving a credential. */
     assert(!RegSetValueExW(registry, a, 0, REG_BINARY, cipher.pbData, cipher.cbData));
@@ -249,21 +262,21 @@ int main(void)
     struct w2_command_msg cmd = {.command = CMD_LIST, .version = 1};
     struct w2_reply result = {0};
     device = (HANDLE)(ULONG_PTR)1;
-    stations_command(&cmd, &result);
+    stations_command_bound(&cmd, 0, &result);
     assert(!result.error && strstr(result.text, "bind callbacks since driver load: 0"));
     history.total = 1;
     history.records[0] = (struct w2_bind_record){1, W2_INFRA, 0xc00000bb, L"test-adapter"};
     memset(&result, 0, sizeof(result));
-    stations_command(&cmd, &result);
+    stations_command_bound(&cmd, 0, &result);
     assert(!result.error && strstr(result.text, "test-adapter: infrastructure mode, NDIS 0xc00000bb"));
     cmd.command = CMD_SCAN;
     memset(&result, 0, sizeof(result));
-    stations_command(&cmd, &result);
+    stations_command_bound(&cmd, 0, &result);
     assert(result.error == ERROR_DEVICE_NOT_CONNECTED && strstr(result.text, "binding details"));
     cmd.command = CMD_LIST;
     enum_error = ERROR_ACCESS_DENIED;
     memset(&result, 0, sizeof(result));
-    stations_command(&cmd, &result);
+    stations_command_bound(&cmd, 0, &result);
     assert(result.error == enum_error && strstr(result.text, "Cannot enumerate Wzc2kIo interfaces"));
     reconnect_test();
     puts("Service replay passed: CryptoAPI success/failure, WPA2 replies, key OIDs, group rekey and diagnostics.");

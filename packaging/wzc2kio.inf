@@ -4,7 +4,7 @@ Signature="$Windows NT$"
 Class=NetTrans
 ClassGuid={4D36E975-E325-11CE-BFC1-08002BE10318}
 Provider=%Provider%
-DriverVer=12/03/2026,0.1.0.4
+DriverVer=12/03/2026,0.2.0.0
 [Manufacturer]
 %Provider%=Devices
 [Devices]

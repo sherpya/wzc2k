@@ -2,6 +2,7 @@
 
 A WPA2-Personal (AES-CCMP) connection manager for Windows 2000 Professional SP4 x86.
 The first hardware target is the Broadcom BCM43143 USB miniport from brcmfmac-win.
+The package includes a Win32 tray application and a command-line client for the same service.
 On a Windows 2000 SP4 x86 guest, version 0.1.0.3 connected the BCM43143 to a
 WPA2-Personal network, obtained a DHCP lease and carried bidirectional LAN traffic.
 
@@ -19,7 +20,8 @@ Uninstalling wzc2k restores the previous settings and restarts `WZCSVC` if it wa
    select **wzc2k wireless configuration protocol**. You can also install it first from an adapter's
    Properties → Install → Protocol → Have Disk, then run setup to activate the service.
    Restart if setup requests it. Keep the extracted directory for uninstall.
-3. Run `wzc2k list`, `wzc2k scan` and `wzc2k connect "your SSID"`.
+3. While disconnected, click the wireless tray icon, select your network and click **Connect**.
+   To use the console, run `wzc2k list`, `wzc2k scan` and `wzc2k connect "your SSID"`.
    Enter the 8–63 printable ASCII character passphrase at the console. The CLI accepts UTF-8 encoded
    SSIDs up to 32 bytes. Use `wzc2k --interface "{adapter-guid}" connect "your SSID"` if necessary.
 4. Use `wzc2k status` to see association, WPA2 authentication, IPv4 configuration and last error.
@@ -36,8 +38,9 @@ Uninstalling wzc2k restores the previous settings and restarts `WZCSVC` if it wa
    Setup prints HRESULTs or Win32 errors. Network component diagnostics are in
    `%SystemRoot%\setupapi.log`.
 
-The CLI and service install under `%SystemRoot%\System32`. The LocalSystem service owns the EAPOL
-session. A local administrator uses the service over a named pipe. Saved PMKs use DPAPI in the
+The tray, CLI and service install under `%SystemRoot%\System32`. The LocalSystem service owns the EAPOL
+session. Interactive users can view adapter status and scan results. The service accepts configuration changes
+only on its separate administrator-only named pipe. Saved PMKs use DPAPI in the
 service account's context. The standalone NDIS 5.0 protocol binds to Ethernet-style wireless
 miniports, passes only Wi-Fi configuration OIDs and EtherType 0x888e frames, and leaves IP traffic
 with the normal Windows TCP/IP stack. XP SP3 x86 supports the same test procedure.
@@ -48,20 +51,40 @@ to the separate Wzc2kIo protocol. If none are available, it reports how many tim
 NDIS called the bind handler and shows up to eight recent adapters, steps and NDIS
 status codes. Zero callbacks means NDIS has not called the handler since driver load.
 
-To replace an earlier test build, run `wzc2k-setup.exe uninstall` from the old directory,
-honor any restart request, then extract the new package to a fresh directory and run
-its installer. Setup reuses an existing network component on a repeated install.
-The miniport and firmware can stay installed. For guests running 0.1.0.2 or
-0.1.0.3, the update to 0.1.0.4 needs only the new service executable. From the newly
-extracted folder, run these commands as an administrator:
+## Wireless tray
 
-```bat
-net stop Wzc2k
-copy /y wzc2ksvc.exe "%SystemRoot%\System32\wzc2ksvc.exe"
-net start Wzc2k
-```
+Version 0.2.0.0 starts `wzc2ktray.exe` in the installing user's interactive session and registers
+it for subsequent logons. To update a 0.1.0.4 installation, extract the full new package into a
+local directory and run `wzc2k-setup.exe install` from that directory as an administrator.
+The existing service is stopped for the update and saved networks are retained. The tray uses
+the new service's structured status replies. Older command-line clients can still use the service.
 
-Version 0.1.0.4 stores the protected profile under the BCM43143 firmware MAC.
+The icon appears when the service binds a wireless adapter and disappears when the last one is
+removed. A saved network reconnects in the background. If the first scan finds networks and the
+adapter has no saved profile, click the notification balloon to open the list. A left click on the tray icon
+opens **Wireless Connection Status** when the radio is associated and **Wireless Networks** when disconnected.
+Use **View wireless networks** in the status window, the icon's shortcut menu, or `wzc2ktray.exe`
+to open the list at any time. With more than one adapter, use the drop-down list.
+**Refresh** updates the scan. Select a named WPA2-Personal/AES network and click **Connect**.
+**Status** shows radio association, WPA2 progress and IPv4. The icon's shortcut menu also offers
+**Disconnect** and **Forget network**. Closing the window or exiting the tray leaves the service running.
+
+The **Language** menu offers English, Italian and the system UI language. The system setting uses
+Italian on an Italian desktop and English elsewhere. The menu choice is saved for the current user.
+`wzc2ktray.exe /lang:en` and `wzc2ktray.exe /lang:it` override the language for the current run.
+Command-line output remains in English for scripts.
+
+The **Tray icons** menu defaults to **Classic (16 colors)** for the stock Windows 2000 shell.
+Choose **Extended (256 colors)** for an Explorer configured to display 8-bit tray icons,
+such as the [Windows 2000 SP4 Explorer patch by Dr. Hoiby](https://www.dr-hoiby.com/TrayIconIn256Color/).
+Both sets contain original 16×16 indexed icons and 1-bit transparency masks. The selection applies
+immediately and is saved for the current user.
+
+For guests running a test build older than 0.1.0.4, uninstall the old package from
+its extracted directory, restart if requested, then install the full current package.
+The miniport and firmware can stay installed.
+
+Since version 0.1.0.4 the service stores the protected profile under the BCM43143 firmware MAC.
 Keep using the current Windows GUID for `--interface`. The service migrates the
 previous GUID's profile when it sees that GUID again. If Windows has already
 assigned another GUID and `status` shows `Saved profile: no`, connect once to
@@ -73,6 +96,8 @@ save the profile under the new MAC-based ID. After reattachment, compare
 Install GNU make, i686 MinGW-w64 GCC/binutils with DDK headers, Python 3 and pefile.
 Run `make -j4 archive` for `build/wzc2k-win2k-i386.zip` and `make test` with a native C compiler
 for the EAPOL receive replay and upstream RSNA tests. `OUT`, `CROSS` and `SOURCE_DATE_EPOCH` are selectable.
+Run `make test-service test-pipe` for the controller and IPC replays. With Wine and a display
+available, `make test-tray` exercises both languages, icon sets and USB arrival/removal with a simulated adapter.
 The unstripped protocol driver and its map are next to the ZIP. The build uses a generated
 MinGW header in the output directory.
 

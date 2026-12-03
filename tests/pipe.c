@@ -7,11 +7,12 @@
 #include "../src/service.c"
 #undef main
 #define wmain cli_main
+#include "../src/client.c"
 #include "../src/cli.c"
 #undef wmain
 
-static WCHAR name[80];
-static HANDLE server_pipe, stop;
+static WCHAR name[80], view_name[100];
+static HANDLE server_pipe, view_pipe, stop;
 static LONG commands;
 void stations_start(void)
 {
@@ -22,8 +23,14 @@ void stations_stop(void)
 void stations_tick(void)
 {
 }
-void stations_command(const struct w2_command_msg *request, struct w2_reply *reply)
+void stations_command_bound(const struct w2_command_msg *request, ULONG binding, struct w2_reply *reply)
 {
+    if (request->version == 2 && request->command == CMD_SNAPSHOT) {
+        assert(binding == 0);
+        reply->snapshot.count = 0;
+        return;
+    }
+    assert(binding == 0);
     assert(request->version == 1 && request->command == CMD_LIST);
     ++commands;
     strcpy(reply->text, "No bound wireless interfaces.\n");
@@ -31,7 +38,7 @@ void stations_command(const struct w2_command_msg *request, struct w2_reply *rep
 static DWORD WINAPI server(void *unused)
 {
     (void)unused;
-    return serve(server_pipe, stop);
+    return serve(server_pipe, view_pipe, stop);
 }
 static DWORD WINAPI list(void *unused)
 {
@@ -49,6 +56,22 @@ static DWORD WINAPI list(void *unused)
     CloseHandle(p);
     return 0;
 }
+/* The observation endpoint can return status but cannot change a profile.
+ * The server ACL separately restricts connections to interactive users and administrators. */
+static void observer(ULONG command, DWORD expected)
+{
+    HANDLE p = open_service_pipe(view_name);
+    assert(p != INVALID_HANDLE_VALUE);
+    struct w2_gui_request q = {.message = {.version = 2, .command = command}};
+    struct w2_reply r;
+    DWORD size;
+    assert(WriteFile(p, &q, sizeof(q), &size, NULL) && size == sizeof(q));
+    assert(ReadFile(p, &r, sizeof(r), &size, NULL) && size == sizeof(r));
+    assert(r.error == expected);
+    BYTE ack = 1;
+    WriteFile(p, &ack, 1, &size, NULL);
+    CloseHandle(p);
+}
 int main(void)
 {
     swprintf(name, ARRAYSIZE(name), L"\\\\.\\pipe\\wzc2k-test-%lu", GetCurrentProcessId());
@@ -58,6 +81,11 @@ int main(void)
                                    PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT, 1, sizeof(struct w2_reply),
                                    sizeof(struct w2_command_msg), 1000, NULL);
     assert(server_pipe != INVALID_HANDLE_VALUE);
+    swprintf(view_name, ARRAYSIZE(view_name), L"%ls-view", name);
+    view_pipe = CreateNamedPipeW(view_name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                                 PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT, 1, sizeof(struct w2_reply),
+                                 sizeof(struct w2_gui_request), 1000, NULL);
+    assert(view_pipe != INVALID_HANDLE_VALUE);
     HANDLE worker = CreateThread(NULL, 0, server, NULL, 0, NULL);
     assert(worker);
     /* A client opens the only instance and never submits a request. Concurrent lists must wait and recover. */
@@ -74,12 +102,15 @@ int main(void)
     CloseHandle(stalled);
     for (unsigned i = 0; i < 10; ++i)
         list(NULL);
+    observer(CMD_SNAPSHOT, ERROR_SUCCESS);
+    observer(CMD_FORGET, ERROR_ACCESS_DENIED);
     SetEvent(stop);
     assert(WaitForSingleObject(worker, 2000) == WAIT_OBJECT_0);
     DWORD result;
     assert(GetExitCodeThread(worker, &result) && result == 0 && commands == 13);
     CloseHandle(worker);
     CloseHandle(server_pipe);
+    CloseHandle(view_pipe);
     CloseHandle(stop);
     puts("Pipe passed: stalled client, three concurrent lists, ten consecutive lists and service stop.");
     return 0;
