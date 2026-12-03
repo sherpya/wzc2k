@@ -1,0 +1,44 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
+[Version]
+Signature="$Windows NT$"
+Class=NetTrans
+ClassGuid={4D36E975-E325-11CE-BFC1-08002BE10318}
+Provider=%Provider%
+DriverVer=12/03/2026,0.1.0.0
+[Manufacturer]
+%Provider%=Devices
+[Devices]
+%Protocol%=ProtocolInstall,Wzc2k_Protocol
+[ProtocolInstall.NT]
+Characteristics=0x8
+CopyFiles=DriverFiles
+AddReg=ProtocolReg
+[ProtocolInstall.NT.Services]
+AddService=Wzc2kIo,,ProtocolService
+[ProtocolInstall.NT.Remove]
+DelFiles=DriverFiles
+[ProtocolInstall.NT.Remove.Services]
+DelService=Wzc2kIo,0x200
+[ProtocolReg]
+HKR,Ndi,Service,0,"Wzc2kIo"
+HKR,Ndi,HelpText,0,%Protocol%
+HKR,Ndi\Interfaces,UpperRange,0,"noupper"
+HKR,Ndi\Interfaces,LowerRange,0,"ndis5,ndis4"
+[ProtocolService]
+DisplayName=%Protocol%
+ServiceType=1
+StartType=1
+ErrorControl=1
+ServiceBinary=%12%\wzc2kio.sys
+LoadOrderGroup=NDIS
+[DestinationDirs]
+DriverFiles=12
+[DriverFiles]
+wzc2kio.sys
+[SourceDisksNames]
+1=%Provider%,,,
+[SourceDisksFiles]
+wzc2kio.sys=1
+[Strings]
+Provider="wzc2k"
+Protocol="wzc2k wireless configuration protocol"
