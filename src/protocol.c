@@ -4,6 +4,7 @@
 #include <ntifs.h>
 #include <ndis.h>
 #include "wire.h"
+#include "receive.h"
 
 #define TAG 0x32435a57
 #define RING 12
@@ -14,6 +15,7 @@ struct frame {
 struct binding {
     LIST_ENTRY list;
     struct w2_adapter info;
+    ULONG attempt;
     NDIS_HANDLE handle, packets, buffers;
     KEVENT done;
     NDIS_STATUS result;
@@ -29,6 +31,8 @@ static LIST_ENTRY bindings;
 static KMUTEX mutex;
 static LONG serial;
 static NDIS_HANDLE protocol;
+static KSPIN_LOCK history_lock;
+static struct w2_bind_history history;
 static PDEVICE_OBJECT device;
 static UNICODE_STRING link = RTL_CONSTANT_STRING(L"\\DosDevices\\Wzc2kIo");
 
@@ -109,55 +113,34 @@ static void NTAPI status_change(NDIS_HANDLE c, NDIS_STATUS s, PVOID buffer, UINT
         b->count = 0;
     KeReleaseSpinLock(&b->lock, irql);
 }
-static BOOLEAN eapol(const UCHAR *buf, ULONG n)
-{
-    return n >= 14 && n <= W2_MAX_FRAME && buf[12] == 0x88 && buf[13] == 0x8e;
-}
-static void enqueue(struct binding *b, const UCHAR *h, const UCHAR *p, UINT n)
+static void enqueue(struct binding *b, const UCHAR *bytes, UINT len)
 {
     KIRQL irql;
-    if (n > W2_MAX_FRAME - 14 || !eapol(h, 14))
-        return;
     KeAcquireSpinLock(&b->lock, &irql);
     if (b->count < RING) {
         struct frame *f = &b->ring[(b->head + b->count++) % RING];
-        f->len = n + 14;
-        RtlCopyMemory(f->bytes, h, 14);
-        RtlCopyMemory(f->bytes + 14, p, n);
+        f->len = len;
+        RtlCopyMemory(f->bytes, bytes, len);
     }
     KeReleaseSpinLock(&b->lock, irql);
 }
 static NDIS_STATUS NTAPI receive(NDIS_HANDLE c, NDIS_HANDLE mac, PVOID hdr, UINT hn, PVOID look, UINT ln, UINT size)
 {
-    (void)mac;
-    if (hn != 14 || ln < size || !eapol(hdr, hn) || size > W2_MAX_FRAME - 14)
+    struct binding *b = c;
+    UCHAR copy[W2_MAX_FRAME];
+    UINT len = copy_eapol_indication(b->handle, mac, hdr, hn, look, ln, size, copy);
+    if (!len)
         return NDIS_STATUS_NOT_ACCEPTED;
-    enqueue(c, hdr, look, size);
+    enqueue(b, copy, len);
     return NDIS_STATUS_SUCCESS;
 }
 static INT NTAPI receive_packet(NDIS_HANDLE c, PNDIS_PACKET packet)
 {
-    PNDIS_BUFFER b;
-    UINT total, offset = 0;
     UCHAR copy[W2_MAX_FRAME];
-    NdisQueryPacket(packet, NULL, NULL, &b, &total);
-    if (total < 14 || total > sizeof(copy))
-        return 0;
-    while (b) {
-        void *ptr;
-        UINT n;
-        NdisQueryBufferSafe(b, &ptr, &n, NormalPagePriority);
-        if (n > total - offset || (n && !ptr))
-            return 0;
-        if (offset == 0 && n >= 14 && !eapol(ptr, total))
-            return 0;
-        if (n)
-            RtlCopyMemory(copy + offset, ptr, n);
-        offset += n;
-        NdisGetNextBuffer(b, &b);
-    }
-    if (offset == total)
-        enqueue(c, copy, copy + 14, total - 14);
+    UINT len = copy_eapol_packet(packet, copy);
+    if (len)
+        enqueue(c, copy, len);
+    /* The miniport can reuse its buffers as soon as the callback returns. */
     return 0;
 }
 static void close_binding(struct binding *b)
@@ -166,6 +149,29 @@ static void close_binding(struct binding *b)
     KeClearEvent(&b->done);
     NdisCloseAdapter(&s, b->handle);
     wait_for(b, s);
+}
+static ULONG begin_bind(PNDIS_STRING name)
+{
+    struct w2_bind_record next = {.step = W2_NAME, .status = NDIS_STATUS_NOT_ACCEPTED};
+    ULONG chars = min(name->Length / sizeof(WCHAR), RTL_NUMBER_OF(next.name) - 1);
+    RtlCopyMemory(next.name, name->Buffer, chars * sizeof(WCHAR));
+    KIRQL irql;
+    KeAcquireSpinLock(&history_lock, &irql);
+    next.attempt = ++history.total;
+    history.records[(next.attempt - 1) % RTL_NUMBER_OF(history.records)] = next;
+    KeReleaseSpinLock(&history_lock, irql);
+    return next.attempt;
+}
+static void record_step(ULONG attempt, enum w2_bind_step step, NDIS_STATUS status)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&history_lock, &irql);
+    struct w2_bind_record *record = &history.records[(attempt - 1) % RTL_NUMBER_OF(history.records)];
+    if (record->attempt == attempt) {
+        record->step = step;
+        record->status = status;
+    }
+    KeReleaseSpinLock(&history_lock, irql);
 }
 static void NTAPI bind_adapter(PNDIS_STATUS out, NDIS_HANDLE ctx, PNDIS_STRING name, PVOID one, PVOID two)
 {
@@ -179,37 +185,50 @@ static void NTAPI bind_adapter(PNDIS_STATUS out, NDIS_HANDLE ctx, PNDIS_STRING n
     (void)ctx;
     (void)one;
     (void)two;
+    ULONG attempt = begin_bind(name);
+    ULONG chars = name->Length / sizeof(WCHAR);
+    if (chars && !name->Buffer[chars - 1])
+        --chars;
     *out = NDIS_STATUS_NOT_ACCEPTED;
-    if (name->Length != (8 + 38) * sizeof(WCHAR) || !RtlPrefixUnicodeString(&prefix, name, TRUE) ||
-        name->Buffer[8] != '{' || name->Buffer[45] != '}')
+    if (chars != 8 + 38 || !RtlPrefixUnicodeString(&prefix, name, TRUE) || name->Buffer[8] != '{' ||
+        name->Buffer[45] != '}')
         return;
     b = ExAllocatePoolWithTag(NonPagedPool, sizeof(*b), TAG);
     if (!b) {
         *out = NDIS_STATUS_RESOURCES;
+        record_step(attempt, W2_ALLOC, *out);
         return;
     }
     RtlZeroMemory(b, sizeof(*b));
+    b->attempt = attempt;
     RtlCopyMemory(b->info.guid, name->Buffer + 8, 38 * sizeof(WCHAR));
     KeInitializeSpinLock(&b->lock);
     KeInitializeEvent(&b->done, NotificationEvent, FALSE);
+    enum w2_bind_step step = W2_OPEN;
+    record_step(attempt, step, NDIS_STATUS_PENDING);
     NdisOpenAdapter(&s, &detail, &b->handle, &index, &medium, 1, protocol, b, name, 0, NULL);
     if ((s = wait_for(b, s)) != NDIS_STATUS_SUCCESS)
         goto done;
+    step = W2_INFRA;
+    record_step(attempt, step, NDIS_STATUS_PENDING);
     if ((s = request(b, FALSE, OID_802_11_INFRASTRUCTURE_MODE, &value, sizeof(value), &used)) != NDIS_STATUS_SUCCESS)
         goto close;
+    step = W2_PACKETS;
     NdisAllocatePacketPool(&s, &b->packets, 1, 0);
     if (s != NDIS_STATUS_SUCCESS)
         goto close;
+    step = W2_BUFFERS;
     NdisAllocateBufferPool(&s, &b->buffers, 1);
     if (s != NDIS_STATUS_SUCCESS)
         goto close;
-    /* NDIS may use legacy lookahead indications for a resource-limited RX packet. */
-    value = W2_MAX_FRAME - 14;
-    if ((s = request(b, TRUE, OID_GEN_CURRENT_LOOKAHEAD, &value, sizeof(value), &used)) != NDIS_STATUS_SUCCESS)
-        goto close;
+    /* The receive handlers work with the binding's default lookahead. */
     value = NDIS_PACKET_TYPE_DIRECTED | NDIS_PACKET_TYPE_BROADCAST | NDIS_PACKET_TYPE_MULTICAST;
+    step = W2_MULTICAST;
+    record_step(attempt, step, NDIS_STATUS_PENDING);
     if ((s = request(b, TRUE, OID_802_3_MULTICAST_LIST, group, sizeof(group), &used)) != NDIS_STATUS_SUCCESS)
         goto close;
+    step = W2_FILTER;
+    record_step(attempt, step, NDIS_STATUS_PENDING);
     if ((s = request(b, TRUE, OID_GEN_CURRENT_PACKET_FILTER, &value, sizeof(value), &used)) != NDIS_STATUS_SUCCESS)
         goto close;
     if (request(b, FALSE, OID_GEN_MEDIA_CONNECT_STATUS, &value, sizeof(value), &used) == NDIS_STATUS_SUCCESS && !value)
@@ -217,12 +236,14 @@ static void NTAPI bind_adapter(PNDIS_STATUS out, NDIS_HANDLE ctx, PNDIS_STRING n
     b->info.id = InterlockedIncrement(&serial);
     lock();
     InsertTailList(&bindings, &b->list);
+    record_step(attempt, W2_READY, NDIS_STATUS_SUCCESS);
     unlock();
     *out = NDIS_STATUS_SUCCESS;
     return;
 close:
     close_binding(b);
 done:
+    record_step(attempt, step, s);
     if (b->buffers)
         NdisFreeBufferPool(b->buffers);
     if (b->packets)
@@ -236,6 +257,7 @@ static void NTAPI unbind_adapter(PNDIS_STATUS out, NDIS_HANDLE context, NDIS_HAN
     (void)unbind;
     lock();
     RemoveEntryList(&b->list);
+    record_step(b->attempt, W2_UNBOUND, NDIS_STATUS_SUCCESS);
     unlock();
     close_binding(b);
     NdisFreeBufferPool(b->buffers);
@@ -308,6 +330,16 @@ static NTSTATUS control(void *data, ULONG in, ULONG capacity, ULONG *used)
     if (in < sizeof(r) || in > W2_MAX_OID + sizeof(r) || capacity > W2_MAX_OID)
         return STATUS_INVALID_PARAMETER;
     RtlCopyMemory(&r, data, sizeof(r));
+    if (r.operation == W2_BIND_HISTORY) {
+        KIRQL irql;
+        if (capacity < sizeof(history))
+            return STATUS_BUFFER_TOO_SMALL;
+        KeAcquireSpinLock(&history_lock, &irql);
+        RtlCopyMemory(data, &history, sizeof(history));
+        KeReleaseSpinLock(&history_lock, irql);
+        *used = sizeof(history);
+        return STATUS_SUCCESS;
+    }
     for (node = bindings.Flink; node != &bindings; node = node->Flink, ++index) {
         struct binding *b = CONTAINING_RECORD(node, struct binding, list);
         KIRQL irql;
@@ -421,6 +453,7 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry)
     NDIS_STRING proto = RTL_CONSTANT_STRING(L"Wzc2kIo");
     (void)registry;
     InitializeListHead(&bindings);
+    KeInitializeSpinLock(&history_lock);
     KeInitializeMutex(&mutex, 0);
     NTSTATUS s = IoCreateDevice(driver, 0, &name, FILE_DEVICE_NETWORK, FILE_DEVICE_SECURE_OPEN, FALSE, &device);
     if (!NT_SUCCESS(s))

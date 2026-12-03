@@ -21,7 +21,7 @@ $(PKG) $(OUT)/ddk:
 	mkdir -p "$@"
 $(OUT)/ddk/ndis.h: tools/mingw-ndis.py $(DDK)/ndis.h | $(OUT)/ddk
 	python3 $< "$(DDK)" "$@"
-$(OUT)/wzc2kio.debug.sys: src/protocol.c src/wire.h $(OUT)/ddk/ndis.h Makefile
+$(OUT)/wzc2kio.debug.sys: src/protocol.c src/wire.h src/receive.h $(OUT)/ddk/ndis.h Makefile
 	$(CC) $(CFLAGS) -DNDIS50 -D_X86_=1 -DNTDDI_VERSION=0x05000400 -DNTDDI_WINVISTA=NTDDI_VISTA -fms-extensions -isystem $(OUT)/ddk -isystem $(DDK) -ffreestanding -fno-builtin -mgeneral-regs-only -fno-stack-protector -nostdlib -Wl,--entry,_DriverEntry@8,--subsystem,native:5.0,--major-os-version,5,--minor-os-version,0,--wdmdriver,--enable-reloc-section,--insert-timestamp,-Map,$(OUT)/wzc2kio.map $< -lndis -lntoskrnl -lhal -lgcc -o $@
 $(PKG)/wzc2kio.sys: $(OUT)/wzc2kio.debug.sys | $(PKG)
 	$(CROSS)objcopy --strip-all "$<" "$@"
@@ -36,6 +36,8 @@ $(PKG)/wzc2kio.inf: packaging/wzc2kio.inf | $(PKG)
 $(PKG)/%: % | $(PKG)
 	cp "$<" "$@"
 test: | $(PKG)
+	$(HOSTCC) -std=c99 -O2 -Wall -Wextra tests/receive.c -o $(OUT)/test-receive
+	$(OUT)/test-receive
 	$(HOSTCC) -std=c99 -D_RSNA_HOST_TEST $(RSNA) vendor/rsna/test_rsna.c -o $(OUT)/test-rsna
 	$(OUT)/test-rsna
 HOSTCC ?= cc
@@ -51,3 +53,8 @@ TESTCC ?= x86_64-w64-mingw32-gcc
 test-service: | $(PKG)
 	$(TESTCC) -std=gnu11 -O2 -Wall -Wextra -DRSNA_USE_STDINT -Ivendor/rsna tests/station-replay.c $(RSNA) -liphlpapi -lcrypt32 -ladvapi32 -o $(OUT)/test-service.exe
 	WINEDEBUG=-all $(WINE) $(OUT)/test-service.exe
+
+.PHONY: test-pipe
+test-pipe: | $(PKG)
+	$(TESTCC) -std=gnu11 -O2 -Wall -Wextra tests/pipe.c -ladvapi32 -o $(OUT)/test-pipe.exe
+	WINEDEBUG=-all $(WINE) $(OUT)/test-pipe.exe

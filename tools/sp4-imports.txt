@@ -33,6 +33,7 @@ hal.dll KeGetCurrentIrql
 hal.dll KfAcquireSpinLock
 hal.dll KfReleaseSpinLock
 iphlpapi.dll GetAdaptersInfo
+kernel32.dll CancelIo
 kernel32.dll CloseHandle
 kernel32.dll ConnectNamedPipe
 kernel32.dll CopyFileW
@@ -53,6 +54,7 @@ kernel32.dll GetLastError
 kernel32.dll GetModuleFileNameW
 kernel32.dll GetModuleHandleA
 kernel32.dll GetModuleHandleW
+kernel32.dll GetOverlappedResult
 kernel32.dll GetProcAddress
 kernel32.dll GetStartupInfoA
 kernel32.dll GetStartupInfoW
@@ -71,13 +73,16 @@ kernel32.dll ReleaseMutex
 kernel32.dll SetConsoleMode
 kernel32.dll SetEvent
 kernel32.dll SetFileAttributesW
+kernel32.dll SetLastError
 kernel32.dll SetNamedPipeHandleState
 kernel32.dll SetUnhandledExceptionFilter
 kernel32.dll Sleep
 kernel32.dll TlsGetValue
 kernel32.dll VirtualProtect
 kernel32.dll VirtualQuery
+kernel32.dll WaitForMultipleObjects
 kernel32.dll WaitForSingleObject
+kernel32.dll WaitNamedPipeW
 kernel32.dll WideCharToMultiByte
 kernel32.dll WriteFile
 msvcrt.dll __getmainargs
@@ -143,6 +148,7 @@ ndis.sys NdisDeregisterProtocol
 ndis.sys NdisFreeBufferPool
 ndis.sys NdisFreePacket
 ndis.sys NdisFreePacketPool
+ndis.sys NdisGetReceivedPacket
 ndis.sys NdisOpenAdapter
 ndis.sys NdisRegisterProtocol
 ndis.sys NdisRequest

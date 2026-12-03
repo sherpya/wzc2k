@@ -24,10 +24,15 @@ struct profile {
 struct station {
     struct w2_adapter adapter;
     struct profile profile;
+    WCHAR profile_id[17];
     RSNA_CTX rsna;
     enum phase phase;
     DWORD since, generation, group_serial, error, profile_error;
-    BOOL seen, want, saved, radio, installed, pairwise_active;
+    DWORD random_error;
+    RSNA_STATUS rsna_error;
+    const char *rejected_message;
+    BOOL seen, want, saved, radio, installed, pairwise_active, load_pending;
+    DWORD profile_attempt;
     ULONG group_mask;
     BYTE local[6], ap[6];
 };
@@ -35,6 +40,7 @@ static struct station stations[MAX_STATIONS];
 static HANDLE device = INVALID_HANDLE_VALUE;
 static HCRYPTPROV provider;
 static DWORD discovered;
+static DWORD discovery_error;
 static union {
     ULONG align;
     BYTE bytes[W2_MAX_OID];
@@ -77,57 +83,115 @@ static DWORD number(struct station *s, ULONG oid, ULONG n)
 {
     return set(s, oid, &n, sizeof(n));
 }
-static DWORD profiles(struct station *s, int action)
+enum profile_action { PROFILE_LOAD, PROFILE_SAVE, PROFILE_FORGET };
+
+static DWORD identify_profile(struct station *s)
 {
-    HKEY key;
-    DWORD n, type, err;
-    DATA_BLOB input = {0}, output = {0};
-    BYTE cipher[2048];
-    if (action == 1)
-        err = RegCreateKeyExW(HKEY_LOCAL_MACHINE, PROFILE_KEY, 0, NULL, 0, KEY_SET_VALUE, NULL, &key, NULL);
-    else
-        err = RegOpenKeyExW(HKEY_LOCAL_MACHINE, PROFILE_KEY, 0, action == 2 ? KEY_SET_VALUE : KEY_QUERY_VALUE, &key);
+    if (s->profile_id[0])
+        return ERROR_SUCCESS;
+    BYTE mac[6];
+    static const BYTE zero[6];
+    DWORD n, err = query(s, OID_802_3_CURRENT_ADDRESS, mac, sizeof(mac), &n);
     if (err)
         return err;
-    if (action == 2)
-        err = RegDeleteValueW(key, s->adapter.guid);
-    else if (action == 1) {
-        input.pbData = (BYTE *)&s->profile;
-        input.cbData = sizeof(s->profile);
-        if (!CryptProtectData(&input, L"wzc2k", NULL, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &output))
-            err = GetLastError();
-        else
-            err = RegSetValueExW(key, s->adapter.guid, 0, REG_BINARY, output.pbData, output.cbData);
-    } else {
+    if (n != sizeof(mac) || (mac[0] & 1) || !memcmp(mac, zero, sizeof(mac)))
+        return ERROR_INVALID_DATA;
+    /* brcmfmac returns the same firmware MAC for the current and permanent
+     * address OIDs. Windows can assign a new interface GUID after a replug. */
+    swprintf(s->profile_id, ARRAYSIZE(s->profile_id), L"MAC-%02X%02X%02X%02X%02X%02X", mac[0], mac[1], mac[2], mac[3],
+             mac[4], mac[5]);
+    return ERROR_SUCCESS;
+}
+
+static DWORD delete_legacy_profile(HKEY key, const WCHAR *guid)
+{
+    DWORD err = RegDeleteValueW(key, guid);
+    return err == ERROR_FILE_NOT_FOUND ? ERROR_SUCCESS : err;
+}
+
+static DWORD load_profile(HKEY key, const WCHAR *name, struct station *s)
+{
+    BYTE cipher[2048];
+    DWORD n = sizeof(cipher), type;
+    DWORD err = RegQueryValueExW(key, name, NULL, &type, cipher, &n);
+    BOOL legacy = err == ERROR_FILE_NOT_FOUND;
+    if (legacy) {
         n = sizeof(cipher);
         err = RegQueryValueExW(key, s->adapter.guid, NULL, &type, cipher, &n);
+    }
+    if (err)
+        return err;
+    if (!legacy && type == REG_NONE && !n)
+        return ERROR_FILE_NOT_FOUND;
+    if (type != REG_BINARY || !n)
+        return ERROR_INVALID_DATA;
+
+    DATA_BLOB input = {n, cipher}, plain = {0};
+    if (!CryptUnprotectData(&input, NULL, NULL, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &plain))
+        return GetLastError();
+    const struct profile *decoded = (const void *)plain.pbData;
+    if (plain.cbData != sizeof(*decoded) || decoded->version != 1 || !decoded->ssid.SsidLength ||
+        decoded->ssid.SsidLength > sizeof(decoded->ssid.Ssid))
+        err = ERROR_INVALID_DATA;
+    else {
+        if (legacy)
+            err = RegSetValueExW(key, name, 0, REG_BINARY, cipher, n);
         if (!err) {
-            input.pbData = cipher;
-            input.cbData = n;
-            if (type != REG_BINARY)
-                err = ERROR_INVALID_DATA;
-            else if (!CryptUnprotectData(&input, NULL, NULL, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &output))
-                err = GetLastError();
-            else if (output.cbData != sizeof(s->profile))
-                err = ERROR_INVALID_DATA;
-            else {
-                memcpy(&s->profile, output.pbData, output.cbData);
-                if (s->profile.version != 1 || !s->profile.ssid.SsidLength || s->profile.ssid.SsidLength > 32)
-                    err = ERROR_INVALID_DATA;
-            }
+            s->profile = *decoded;
+            if (legacy)
+                err = delete_legacy_profile(key, s->adapter.guid);
         }
     }
-    if (output.pbData) {
-        SecureZeroMemory(output.pbData, output.cbData);
-        LocalFree(output.pbData);
+    SecureZeroMemory(plain.pbData, plain.cbData);
+    LocalFree(plain.pbData);
+    return err;
+}
+
+static DWORD profiles(struct station *s, enum profile_action action)
+{
+    DWORD err = identify_profile(s);
+    if (err)
+        return err;
+    HKEY key;
+    REGSAM access = KEY_QUERY_VALUE | KEY_SET_VALUE;
+    if (action == PROFILE_SAVE)
+        err = RegCreateKeyExW(HKEY_LOCAL_MACHINE, PROFILE_KEY, 0, NULL, 0, access, NULL, &key, NULL);
+    else
+        err = RegOpenKeyExW(HKEY_LOCAL_MACHINE, PROFILE_KEY, 0, access, &key);
+    if (err)
+        return err;
+    if (action == PROFILE_LOAD) {
+        err = load_profile(key, s->profile_id, s);
+    } else if (action == PROFILE_SAVE) {
+        DATA_BLOB plain = {sizeof(s->profile), (BYTE *)&s->profile}, cipher = {0};
+        if (!CryptProtectData(&plain, L"wzc2k", NULL, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &cipher))
+            err = GetLastError();
+        else {
+            err = RegSetValueExW(key, s->profile_id, 0, REG_BINARY, cipher.pbData, cipher.cbData);
+            LocalFree(cipher.pbData);
+            if (!err)
+                err = delete_legacy_profile(key, s->adapter.guid);
+        }
+    } else {
+        /* A marker with no credential also prevents a previously absent GUID
+         * from restoring an older profile when this adapter reappears. */
+        err = RegSetValueExW(key, s->profile_id, 0, REG_NONE, NULL, 0);
+        if (!err)
+            err = delete_legacy_profile(key, s->adapter.guid);
     }
     RegCloseKey(key);
     return err;
 }
-static int random_bytes(void *unused, rsna_u8 *p, rsna_size n)
+static int random_bytes(void *context, rsna_u8 *p, rsna_size n)
 {
-    (void)unused;
-    return provider && CryptGenRandom(provider, n, p);
+    struct station *s = context;
+    /* LiberNT's callback returns zero on success, CryptoAPI returns TRUE. */
+    if (provider && CryptGenRandom(provider, n, p)) {
+        s->random_error = ERROR_SUCCESS;
+        return 0;
+    }
+    s->random_error = provider ? GetLastError() : ERROR_INVALID_HANDLE;
+    return -1;
 }
 static BOOL suite(const BYTE *p, BYTE type)
 {
@@ -302,7 +366,7 @@ static DWORD start_auth(struct station *s)
         return ERROR_INVALID_DATA;
     RsnaSetApAddr(&s->rsna, s->ap);
     RsnaSetStaAddr(&s->rsna, s->local);
-    RsnaSetRandom(&s->rsna, random_bytes, NULL);
+    RsnaSetRandom(&s->rsna, random_bytes, s);
     return 0;
 }
 static DWORD add_key(struct station *s, BOOL pairwise, ULONG index, const BYTE *material, const BYTE *rsc)
@@ -348,8 +412,21 @@ static DWORD frames(struct station *s)
             continue;
         rsna_size outlen = sizeof(out) - 14;
         RSNA_STATE state = RsnaRxEapol(&s->rsna, in + 14, n - 14, out + 14, &outlen);
-        if (state == RSNA_STATE_FAILED)
+        RSNA_STATUS reason = RsnaLastError(&s->rsna);
+        if (reason != RSNA_OK) {
+            const BYTE *key = in + 14 + EAPOL_HDR_LEN + KEYDESC_OFF_KEYINFO;
+            unsigned flags = ((unsigned)key[0] << 8) | key[1];
+            s->rsna_error = reason;
+            s->rejected_message = !(flags & KEYINFO_KEY_ACK)    ? "EAPOL-Key"
+                                  : !(flags & KEYINFO_KEY_TYPE) ? "group key"
+                                  : flags & KEYINFO_KEY_MIC     ? "M3"
+                                                                : "M1";
+        }
+        if (state == RSNA_STATE_FAILED) {
+            if (reason == RSNA_ERR_RANDOM)
+                return s->random_error ? s->random_error : ERROR_GEN_FAILURE;
             return ERROR_LOGON_FAILURE;
+        }
         if (!outlen)
             continue;
         memcpy(out, s->ap, 6);
@@ -371,12 +448,13 @@ static DWORD frames(struct station *s)
             SecureZeroMemory(&keys, sizeof(keys));
             if (err)
                 return err;
+            s->rejected_message = NULL;
             if (!s->installed) {
                 s->installed = TRUE;
                 s->error = 0;
                 change(s, ONLINE);
                 if (!s->saved) {
-                    s->profile_error = profiles(s, 1);
+                    s->profile_error = profiles(s, PROFILE_SAVE);
                     s->saved = !s->profile_error;
                 }
             }
@@ -447,16 +525,22 @@ static void tick(struct station *s)
 }
 static void discover(void)
 {
-    if (device == INVALID_HANDLE_VALUE)
+    if (device == INVALID_HANDLE_VALUE) {
         device = CreateFileW(W2_DEVICE, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
-    if (device == INVALID_HANDLE_VALUE)
-        return;
+        if (device == INVALID_HANDLE_VALUE) {
+            discovery_error = GetLastError();
+            return;
+        }
+    }
+    discovery_error = ERROR_SUCCESS;
     for (int i = 0; i < MAX_STATIONS; ++i)
         stations[i].seen = FALSE;
     for (ULONG i = 0; i < MAX_STATIONS; ++i) {
         struct w2_adapter a;
         DWORD n, err = io(W2_ENUM, i, 0, NULL, 0, &a, sizeof(a), &n);
         if (err || n != sizeof(a)) {
+            if (err != ERROR_NO_MORE_ITEMS)
+                discovery_error = err ? err : ERROR_INVALID_DATA;
             if (err == ERROR_INVALID_HANDLE || err == ERROR_DEVICE_NOT_CONNECTED) {
                 CloseHandle(device);
                 device = INVALID_HANDLE_VALUE;
@@ -476,13 +560,18 @@ static void discover(void)
             continue;
         if (!s->adapter.id) {
             s->adapter = a;
-            DWORD e = profiles(s, 0);
+            s->load_pending = TRUE;
+        }
+        if (s->load_pending && (!s->profile_error || GetTickCount() - s->profile_attempt >= 5000)) {
+            s->profile_attempt = GetTickCount();
+            DWORD e = profiles(s, PROFILE_LOAD);
+            s->load_pending = e && e != ERROR_FILE_NOT_FOUND;
+            s->profile_error = s->load_pending ? e : ERROR_SUCCESS;
             if (!e) {
                 s->saved = s->want = TRUE;
                 change(s, RETRY);
                 s->since -= 5000;
-            } else if (e != ERROR_FILE_NOT_FOUND)
-                s->profile_error = e;
+            }
         }
         s->seen = TRUE;
     }
@@ -536,6 +625,28 @@ static void ip_status(struct station *s, struct w2_reply *r)
             }
     free(list);
 }
+static void show_bind_history(struct w2_reply *r)
+{
+    static const char *const steps[] = {
+        "adapter name", "allocate context", "open adapter",   "infrastructure mode", "packet pool",
+        "buffer pool",  "lookahead",        "multicast list", "packet filter",       "bound",
+        "unbound"};
+    struct w2_bind_history history;
+    DWORD n, err = io(W2_BIND_HISTORY, 0, 0, NULL, 0, &history, sizeof(history), &n);
+    if (err || n != sizeof(history)) {
+        append(r, "Cannot read Wzc2kIo binding history (error %lu). Check the installed protocol version.\n",
+               err ? err : (DWORD)ERROR_INVALID_DATA);
+        return;
+    }
+    append(r, "Wzc2kIo bind callbacks since driver load: %lu\n", history.total);
+    ULONG count = min(history.total, ARRAYSIZE(history.records));
+    for (ULONG i = 0; i < count; ++i) {
+        struct w2_bind_record *b = &history.records[(history.total - count + i) % ARRAYSIZE(history.records)];
+        b->name[ARRAYSIZE(b->name) - 1] = 0;
+        append(r, "  #%lu %ls: %s, NDIS 0x%08lx\n", b->attempt, b->name,
+               b->step < ARRAYSIZE(steps) ? steps[b->step] : "unknown step", b->status);
+    }
+}
 void stations_command(const struct w2_command_msg *c, struct w2_reply *r)
 {
     if (c->version != 1 || c->guid[38] || c->command > CMD_FORGET) {
@@ -543,9 +654,11 @@ void stations_command(const struct w2_command_msg *c, struct w2_reply *r)
         return;
     }
     discover();
-    if (device == INVALID_HANDLE_VALUE) {
-        r->error = ERROR_DEVICE_NOT_CONNECTED;
-        append(r, "Cannot open Wzc2kIo. Check the protocol installation.\n");
+    if (discovery_error) {
+        r->error = discovery_error;
+        append(r, "%s (error %lu).\n",
+               device == INVALID_HANDLE_VALUE ? "Cannot access Wzc2kIo" : "Cannot enumerate Wzc2kIo interfaces",
+               discovery_error);
         return;
     }
     struct station *s = NULL;
@@ -554,21 +667,25 @@ void stations_command(const struct w2_command_msg *c, struct w2_reply *r)
         struct station *p = stations + i;
         if (!p->adapter.id)
             continue;
-        if (c->command == CMD_LIST)
-            append(r, "%ls  %s\n", p->adapter.guid, phases[p->phase]);
         if (!c->guid[0] || !_wcsicmp(c->guid, p->adapter.guid)) {
             s = p;
             ++count;
+            if (c->command == CMD_LIST)
+                append(r, "%ls  %s\n", p->adapter.guid, phases[p->phase]);
         }
     }
     if (c->command == CMD_LIST) {
-        if (!count)
-            append(r, "No bound wireless interfaces.\n");
+        if (!count) {
+            append(r,
+                   c->guid[0] ? "No bound wireless interface matches that GUID.\n" : "No bound wireless interfaces.\n");
+            show_bind_history(r);
+        }
         return;
     }
     if (count != 1) {
-        r->error = ERROR_INVALID_PARAMETER;
-        append(r, count ? "Select an interface with --interface {GUID}.\n" : "Wireless interface unavailable.\n");
+        r->error = count ? ERROR_INVALID_PARAMETER : ERROR_DEVICE_NOT_CONNECTED;
+        append(r, count ? "Select an interface with --interface {GUID}.\n"
+                        : "Wireless interface unavailable. Run wzc2k list for binding details.\n");
         return;
     }
     switch (c->command) {
@@ -576,6 +693,20 @@ void stations_command(const struct w2_command_msg *c, struct w2_reply *r)
         tick(s);
         append(r, "Interface: %ls\nRadio associated: %s\nWPA2: %s\nLast error: %lu\nProfile storage error: %lu\n",
                s->adapter.guid, s->radio ? "yes" : "no", phases[s->phase], s->error, s->profile_error);
+        append(r, "Profile ID: %ls\nSaved profile: %s\n", s->profile_id[0] ? s->profile_id : L"unavailable",
+               s->saved          ? "yes"
+               : s->load_pending ? "waiting to load"
+                                 : "no");
+        if (s->rejected_message) {
+            static const char *const reasons[] = {
+                [RSNA_ERR_PARAM] = "invalid argument",           [RSNA_ERR_TOO_SMALL] = "reply buffer too small",
+                [RSNA_ERR_MALFORMED] = "malformed key message",  [RSNA_ERR_REPLAY] = "replay counter rejected",
+                [RSNA_ERR_MIC] = "MIC verification failed",      [RSNA_ERR_UNWRAP] = "key unwrap failed",
+                [RSNA_ERR_STATE] = "unexpected handshake state", [RSNA_ERR_NO_GTK] = "missing group key",
+                [RSNA_ERR_RANDOM] = "nonce generation failed"};
+            const char *reason = (unsigned)s->rsna_error < ARRAYSIZE(reasons) ? reasons[s->rsna_error] : NULL;
+            append(r, "Last rejected EAPOL-Key: %s (%s)\n", s->rejected_message, reason ? reason : "unknown error");
+        }
         ip_status(s, r);
         break;
     case CMD_SCAN: {
@@ -607,7 +738,9 @@ void stations_command(const struct w2_command_msg *c, struct w2_reply *r)
         RsnaGetPmk(&s->rsna, s->profile.pmk);
         reset_auth(s);
         s->saved = FALSE;
+        s->load_pending = FALSE;
         s->profile_error = 0;
+        s->rejected_message = NULL;
         s->want = TRUE;
         change(s, RETRY);
         s->since -= 5000;
@@ -616,11 +749,12 @@ void stations_command(const struct w2_command_msg *c, struct w2_reply *r)
         break;
     case CMD_FORGET:
     case CMD_DISCONNECT:
+        s->load_pending = FALSE;
         s->want = FALSE;
         r->error = leave(s);
         change(s, IDLE);
         if (c->command == CMD_FORGET) {
-            DWORD err = profiles(s, 2);
+            DWORD err = profiles(s, PROFILE_FORGET);
             if (err && err != ERROR_FILE_NOT_FOUND)
                 r->error = err;
             SecureZeroMemory(&s->profile, sizeof(s->profile));

@@ -21,6 +21,72 @@ static void WINAPI handler(DWORD cmd)
         SetEvent(stop_event);
     }
 }
+/* Only the service thread issues pipe I/O. Drain a cancelled operation before
+ * reusing its OVERLAPPED or releasing the request and reply buffers. */
+static DWORD finish_io(HANDLE pipe, HANDLE stop, OVERLAPPED *op, BOOL immediate, DWORD *size, DWORD timeout)
+{
+    if (immediate)
+        return GetOverlappedResult(pipe, op, size, FALSE) ? ERROR_SUCCESS : GetLastError();
+    DWORD error = GetLastError();
+    if (error != ERROR_IO_PENDING)
+        return error;
+    HANDLE events[] = {stop, op->hEvent};
+    DWORD start = GetTickCount();
+    for (;;) {
+        DWORD wait = WaitForMultipleObjects(2, events, FALSE, 40);
+        if (wait == WAIT_OBJECT_0 + 1)
+            return GetOverlappedResult(pipe, op, size, FALSE) ? ERROR_SUCCESS : GetLastError();
+        if (wait != WAIT_TIMEOUT || (timeout != INFINITE && GetTickCount() - start >= timeout)) {
+            error = wait == WAIT_FAILED    ? GetLastError()
+                    : wait == WAIT_TIMEOUT ? ERROR_SEM_TIMEOUT
+                                           : ERROR_OPERATION_ABORTED;
+            CancelIo(pipe);
+            GetOverlappedResult(pipe, op, size, TRUE);
+            return error;
+        }
+        stations_tick();
+    }
+}
+static DWORD serve(HANDLE pipe, HANDLE stop)
+{
+    OVERLAPPED op = {0};
+    op.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!op.hEvent)
+        return GetLastError();
+    DWORD error = 0;
+    while (WaitForSingleObject(stop, 0) == WAIT_TIMEOUT) {
+        DWORD size = 0;
+        BOOL ok = ConnectNamedPipe(pipe, &op);
+        error = finish_io(pipe, stop, &op, ok, &size, INFINITE);
+        if (error && error != ERROR_PIPE_CONNECTED && error != ERROR_NO_DATA)
+            break;
+        if (error != ERROR_NO_DATA) {
+            struct w2_command_msg command = {0};
+            struct w2_reply reply = {0};
+            ok = ReadFile(pipe, &command, sizeof(command), &size, &op);
+            DWORD read_error = finish_io(pipe, stop, &op, ok, &size, 3000);
+            if (!read_error && size == sizeof(command))
+                stations_command(&command, &reply);
+            else
+                reply.error = ERROR_INVALID_DATA;
+            SecureZeroMemory(&command, sizeof(command));
+            if (!read_error) {
+                ok = WriteFile(pipe, &reply, sizeof(reply), &size, &op);
+                if (!finish_io(pipe, stop, &op, ok, &size, 3000) && size == sizeof(reply)) {
+                    /* The ACK means the client has consumed the reply, so disconnect can discard the pipe buffers. */
+                    BYTE ack;
+                    ok = ReadFile(pipe, &ack, 1, &size, &op);
+                    finish_io(pipe, stop, &op, ok, &size, 2000);
+                }
+            }
+        }
+        DisconnectNamedPipe(pipe);
+        error = 0;
+        stations_tick();
+    }
+    CloseHandle(op.hEvent);
+    return error == ERROR_OPERATION_ABORTED ? ERROR_SUCCESS : error;
+}
 static void WINAPI run(DWORD argc, LPWSTR *argv)
 {
     (void)argc;
@@ -46,8 +112,8 @@ static void WINAPI run(DWORD argc, LPWSTR *argv)
         goto finish;
     }
     SECURITY_ATTRIBUTES sa = {sizeof(sa), sd, FALSE};
-    HANDLE pipe = CreateNamedPipeW(W2_PIPE, PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
-                                   PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_NOWAIT, 1, sizeof(struct w2_reply),
+    HANDLE pipe = CreateNamedPipeW(W2_PIPE, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                                   PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT, 1, sizeof(struct w2_reply),
                                    sizeof(struct w2_command_msg), 1000, &sa);
     LocalFree(sd);
     if (pipe == INVALID_HANDLE_VALUE) {
@@ -56,53 +122,7 @@ static void WINAPI run(DWORD argc, LPWSTR *argv)
     }
     stations_start();
     report(SERVICE_RUNNING, 0);
-    BOOL client = FALSE;
-    DWORD since = 0;
-    while (WaitForSingleObject(stop_event, 40) == WAIT_TIMEOUT) {
-        stations_tick();
-        if (!client) {
-            BOOL ok = ConnectNamedPipe(pipe, NULL);
-            DWORD e = ok ? 0 : GetLastError();
-            if (ok || e == ERROR_PIPE_CONNECTED) {
-                client = TRUE;
-                since = GetTickCount();
-            } else if (e != ERROR_PIPE_LISTENING && e != ERROR_NO_DATA) {
-                err = e;
-                break;
-            } else if (e == ERROR_NO_DATA)
-                DisconnectNamedPipe(pipe);
-        }
-        if (client) {
-            struct w2_command_msg command = {0};
-            DWORD n;
-            if (ReadFile(pipe, &command, sizeof(command), &n, NULL)) {
-                struct w2_reply reply = {0};
-                if (n != sizeof(command))
-                    reply.error = ERROR_INVALID_DATA;
-                else
-                    stations_command(&command, &reply);
-                SecureZeroMemory(&command, sizeof(command));
-                if (WriteFile(pipe, &reply, sizeof(reply), &n, NULL) && n == sizeof(reply)) {
-                    /* Keep the reply until consumed. Polling avoids blocking service shutdown on a stalled client. */
-                    DWORD start = GetTickCount();
-                    while (GetTickCount() - start < 2000 && WaitForSingleObject(stop_event, 15) == WAIT_TIMEOUT) {
-                        BYTE ack;
-                        DWORD got;
-                        if (ReadFile(pipe, &ack, 1, &got, NULL) || GetLastError() == ERROR_BROKEN_PIPE)
-                            break;
-                        stations_tick();
-                    }
-                }
-            } else {
-                DWORD e = GetLastError();
-                SecureZeroMemory(&command, sizeof(command));
-                if (e == ERROR_NO_DATA && GetTickCount() - since < 3000)
-                    continue;
-            }
-            DisconnectNamedPipe(pipe);
-            client = FALSE;
-        }
-    }
+    err = serve(pipe, stop_event);
     stations_stop();
     CloseHandle(pipe);
 finish:

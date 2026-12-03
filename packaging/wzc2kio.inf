@@ -4,7 +4,7 @@ Signature="$Windows NT$"
 Class=NetTrans
 ClassGuid={4D36E975-E325-11CE-BFC1-08002BE10318}
 Provider=%Provider%
-DriverVer=12/03/2026,0.1.0.0
+DriverVer=12/03/2026,0.1.0.4
 [Manufacturer]
 %Provider%=Devices
 [Devices]
@@ -21,6 +21,7 @@ DelFiles=DriverFiles
 DelService=Wzc2kIo,0x200
 [ProtocolReg]
 HKR,Ndi,Service,0,"Wzc2kIo"
+HKR,Ndi,CoServices,0x00010000,"Wzc2kIo"
 HKR,Ndi,HelpText,0,%Protocol%
 HKR,Ndi\Interfaces,UpperRange,0,"noupper"
 HKR,Ndi\Interfaces,LowerRange,0,"ndis5,ndis4"

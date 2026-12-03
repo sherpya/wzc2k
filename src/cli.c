@@ -60,6 +60,23 @@ static BOOL trusted(HANDLE pipe)
     FreeSid(system);
     return ok;
 }
+static HANDLE open_service_pipe(const WCHAR *name)
+{
+    DWORD start = GetTickCount();
+    for (;;) {
+        HANDLE pipe = CreateFileW(name, GENERIC_READ | GENERIC_WRITE | READ_CONTROL, 0, NULL, OPEN_EXISTING,
+                                  SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, NULL);
+        if (pipe != INVALID_HANDLE_VALUE || GetLastError() != ERROR_PIPE_BUSY)
+            return pipe;
+        DWORD elapsed = GetTickCount() - start;
+        if (elapsed >= 10000) {
+            SetLastError(ERROR_SEM_TIMEOUT);
+            return INVALID_HANDLE_VALUE;
+        }
+        if (!WaitNamedPipeW(name, 10000 - elapsed))
+            return INVALID_HANDLE_VALUE;
+    }
+}
 int wmain(int argc, WCHAR **argv)
 {
     static const WCHAR *commands[] = {L"list", L"scan", L"connect", L"status", L"disconnect", L"forget"};
@@ -89,11 +106,11 @@ int wmain(int argc, WCHAR **argv)
             return 1;
         }
     }
-    HANDLE pipe = CreateFileW(W2_PIPE, GENERIC_READ | GENERIC_WRITE | READ_CONTROL, 0, NULL, OPEN_EXISTING,
-                              SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, NULL);
+    HANDLE pipe = open_service_pipe(W2_PIPE);
     if (pipe == INVALID_HANDLE_VALUE) {
+        DWORD error = GetLastError();
         SecureZeroMemory(&m, sizeof(m));
-        fprintf(stderr, "Cannot open the local wzc2k service (error %lu).\n", GetLastError());
+        fprintf(stderr, "Cannot open the local wzc2k service (error %lu).\n", error);
         return 1;
     }
     DWORD mode = PIPE_READMODE_MESSAGE, n, err = 0;
