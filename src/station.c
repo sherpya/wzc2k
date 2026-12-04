@@ -34,7 +34,9 @@ struct station {
     BOOL seen, want, saved, radio, installed, pairwise_active, load_pending;
     DWORD profile_attempt;
     BOOL unsupported, scan_requested;
+    enum { SCAN_UNCHECKED, SCAN_READY, SCAN_NEEDS_SSID } scan_radio;
     DWORD gui_scan;
+    ULONG search_entries, search_matches;
     LONG rssi;
     ULONG group_mask;
     BYTE local[6], ap[6];
@@ -272,16 +274,34 @@ static void collect_network(struct w2_networks *list, const NDIS_WLAN_BSSID_EX *
         item->rssi = e->Rssi;
     }
 }
+/* A previous service instance may have left the miniport disassociated.
+ * Try a normal scan first. Only wake an idle adapter with no usable scan. */
+static BOOL check_scan_radio(struct station *s)
+{
+    if (s->scan_radio != SCAN_UNCHECKED || s->phase == JOIN || s->phase == HANDSHAKE || s->phase == ONLINE)
+        return FALSE;
+    struct w2_media media;
+    DWORD n;
+    if (io(W2_MEDIA, s->adapter.id, 0, NULL, 0, &media, sizeof(media), &n) || n != sizeof(media))
+        return FALSE;
+    s->scan_radio = media.connected ? SCAN_READY : SCAN_NEEDS_SSID;
+    return !media.connected;
+}
 static DWORD networks(struct station *s, struct w2_reply *r, struct w2_networks *list)
 {
     DWORD size, err = query(s, OID_802_11_BSSID_LIST, scratch.bytes, sizeof(scratch.bytes), &size);
     if (err)
-        return err;
+        return err == ERROR_GEN_FAILURE && check_scan_radio(s) ? ERROR_RETRY : err;
     if (size < 4)
         return ERROR_INVALID_DATA;
     ULONG entries = *(ULONG *)scratch.bytes, pos = 4;
+    if (!entries && check_scan_radio(s))
+        return ERROR_RETRY;
+    if (entries)
+        s->scan_radio = SCAN_READY;
     LONG strongest = LONG_MIN;
     BOOL found = FALSE;
+    ULONG matches = 0;
     for (ULONG i = 0; i < entries; ++i) {
         ULONG header = offsetof(NDIS_WLAN_BSSID_EX, IEs);
         if (size - pos < header)
@@ -304,17 +324,23 @@ static DWORD networks(struct station *s, struct w2_reply *r, struct w2_networks 
                    : e->Privacy ? "protected"
                                 : "open",
                    name);
-        } else if (rsn && e->Rssi > strongest && e->Ssid.SsidLength == s->profile.ssid.SsidLength &&
+        } else if (e->Ssid.SsidLength == s->profile.ssid.SsidLength &&
                    !memcmp(e->Ssid.Ssid, s->profile.ssid.Ssid, e->Ssid.SsidLength)) {
-            memcpy(s->ap, e->MacAddress, 6);
-            strongest = e->Rssi;
-            s->rssi = strongest;
-            found = TRUE;
+            ++matches;
+            if (rsn && (!found || e->Rssi > strongest)) {
+                memcpy(s->ap, e->MacAddress, 6);
+                s->rssi = strongest = e->Rssi;
+                found = TRUE;
+            }
         }
         pos += e->Length;
     }
     if (r && !entries)
         append(r, "No networks found.\n");
+    if (!r && !list) {
+        s->search_entries = entries;
+        s->search_matches = matches;
+    }
     return r || list || found ? 0 : ERROR_NOT_FOUND;
 }
 static void change(struct station *s, enum phase phase)
@@ -324,6 +350,22 @@ static void change(struct station *s, enum phase phase)
 }
 static DWORD scan(struct station *s)
 {
+    if (s->scan_radio != SCAN_NEEDS_SSID) {
+        DWORD err = number(s, OID_802_11_BSSID_LIST_SCAN, 0);
+        if (!err || !check_scan_radio(s))
+            return err;
+    }
+    /* Setting a nonempty SSID wakes a legacy NDIS radio after DISASSOCIATE.
+     * An empty SSID would allow the miniport to join an arbitrary network. */
+    NDIS_802_11_SSID idle = {.SsidLength = sizeof(idle.Ssid)};
+    if (!provider)
+        return ERROR_INVALID_HANDLE;
+    if (!CryptGenRandom(provider, sizeof(idle.Ssid), idle.Ssid))
+        return GetLastError();
+    DWORD err = set(s, OID_802_11_SSID, &idle, sizeof(idle));
+    if (err)
+        return err;
+    s->scan_radio = SCAN_READY;
     return number(s, OID_802_11_BSSID_LIST_SCAN, 0);
 }
 static void reset_auth(struct station *s)
@@ -351,7 +393,11 @@ static DWORD leave(struct station *s)
     s->pairwise_active = FALSE;
     s->group_mask = 0;
     reset_auth(s);
-    return number(s, OID_802_11_DISASSOCIATE, 0);
+    s->scan_requested = FALSE;
+    DWORD err = number(s, OID_802_11_DISASSOCIATE, 0);
+    if (!err)
+        s->scan_radio = SCAN_NEEDS_SSID;
+    return err;
 }
 static void fail(struct station *s, DWORD err)
 {
@@ -359,14 +405,13 @@ static void fail(struct station *s, DWORD err)
     s->failed_phase = s->phase;
     if (err == ERROR_LOGON_FAILURE && !s->saved)
         s->want = FALSE;
-    leave(s);
+    if (s->radio || s->phase == JOIN || s->phase == HANDSHAKE || s->phase == ONLINE)
+        leave(s);
     change(s, s->want ? RETRY : IDLE);
 }
 static DWORD associate(struct station *s)
 {
-    DWORD err = networks(s, NULL, NULL);
-    if (err)
-        return err;
+    DWORD err;
     if ((err = number(s, OID_802_11_INFRASTRUCTURE_MODE, Ndis802_11Infrastructure)) ||
         (err = number(s, OID_802_11_AUTHENTICATION_MODE, Ndis802_11AuthModeWPA2PSK)) ||
         (err = number(s, OID_802_11_ENCRYPTION_STATUS, Ndis802_11Encryption3Enabled)) ||
@@ -520,11 +565,18 @@ static void tick(struct station *s)
     case SEARCH:
         if (elapsed < 3000)
             break;
-        err = associate(s);
+        err = networks(s, NULL, NULL);
+        if (err == ERROR_RETRY && s->scan_radio == SCAN_NEEDS_SSID) {
+            err = scan(s);
+            if (!err)
+                change(s, SEARCH);
+        } else if (!err) {
+            change(s, JOIN);
+            s->error = 0;
+            err = associate(s);
+        }
         if (err)
             fail(s, err);
-        else
-            change(s, JOIN);
         break;
     case JOIN:
         if (!s->radio) {
@@ -794,6 +846,11 @@ void stations_command_bound(const struct w2_command_msg *c, ULONG binding, struc
                s->saved          ? "yes"
                : s->load_pending ? "waiting to load"
                                  : "no");
+        if (s->error)
+            append(r, "Last failure during: %s\n", phases[s->failed_phase]);
+        if (s->failed_phase == SEARCH && s->error == ERROR_NOT_FOUND)
+            append(r, "BSSIDs in last connection scan: %lu\nBSSIDs matching requested SSID: %lu\n", s->search_entries,
+                   s->search_matches);
         if (s->rejected_message) {
             static const char *const reasons[] = {
                 [RSNA_ERR_PARAM] = "invalid argument",           [RSNA_ERR_TOO_SMALL] = "reply buffer too small",
@@ -809,22 +866,28 @@ void stations_command_bound(const struct w2_command_msg *c, ULONG binding, struc
     case CMD_NETWORKS:
     case CMD_SCAN: {
         ULONG original_id = s->adapter.id;
-        if (c->command == CMD_NETWORKS && s->scan_requested && GetTickCount() - s->gui_scan < 5000) {
-            r->error = networks(s, NULL, &r->networks);
-            break;
+        BOOL cached = c->command == CMD_NETWORKS && s->scan_requested && GetTickCount() - s->gui_scan < 5000;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (!cached) {
+                r->error = scan(s);
+                if (r->error)
+                    break;
+                s->scan_requested = TRUE;
+                s->gui_scan = GetTickCount();
+                for (int i = 0; i < 30; ++i) {
+                    Sleep(100);
+                    stations_tick();
+                }
+            }
+            if (s->adapter.id != original_id) {
+                r->error = ERROR_DEVICE_NOT_CONNECTED;
+                break;
+            }
+            r->error = networks(s, c->command == CMD_SCAN ? r : NULL, c->command == CMD_NETWORKS ? &r->networks : NULL);
+            if (r->error != ERROR_RETRY || s->scan_radio != SCAN_NEEDS_SSID)
+                break;
+            cached = FALSE;
         }
-        r->error = scan(s);
-        if (r->error)
-            break;
-        s->scan_requested = TRUE;
-        s->gui_scan = GetTickCount();
-        for (int i = 0; i < 30; ++i) {
-            Sleep(100);
-            stations_tick();
-        }
-        r->error = s->adapter.id == original_id ? networks(s, c->command == CMD_SCAN ? r : NULL,
-                                                           c->command == CMD_NETWORKS ? &r->networks : NULL)
-                                                : ERROR_DEVICE_NOT_CONNECTED;
         break;
     }
     case CMD_RESUME:
@@ -869,6 +932,9 @@ void stations_command_bound(const struct w2_command_msg *c, ULONG binding, struc
         s->load_pending = FALSE;
         s->want = FALSE;
         r->error = leave(s);
+        s->error = r->error;
+        s->failed_phase = IDLE;
+        s->rejected_message = NULL;
         change(s, IDLE);
         if (c->command == CMD_FORGET) {
             DWORD err = profiles(s, PROFILE_FORGET);

@@ -51,6 +51,13 @@ to the separate Wzc2kIo protocol. If none are available, it reports how many tim
 NDIS called the bind handler and shows up to eight recent adapters, steps and NDIS
 status codes. Zero callbacks means NDIS has not called the handler since driver load.
 
+On classic NDIS miniports, disconnecting can power down the radio. When a new scan
+needs to wake it, the service sets a random 32-byte SSID before requesting the scan.
+The saved network remains available for the next connection. If a connection search
+reports error 1168, run `wzc2k status` before disconnecting. It reports how many
+BSSIDs the service saw and how many advertised the requested SSID. Connecting
+requires an entry with a compatible WPA2-Personal/CCMP RSN element.
+
 ## Wireless tray
 
 Version 0.2.0.0 starts `wzc2ktray.exe` in the installing user's interactive session and registers
@@ -102,6 +109,13 @@ The unstripped protocol driver and its map are next to the ZIP. The build uses a
 MinGW header in the output directory.
 
 ## Validation
+
+On a physical Compaq Mini 311 running Windows 2000 SP4 x86, the Broadcom BCM4312
+LP-PHY PCIe adapter (`14e4:4315`) used the vendor's `bcmwl5.sys` miniport
+(5.60.350.6). With the scan radio fix, the tester connected, disconnected and
+reconnected from the tray, then confirmed automatic reconnection after reboot.
+The IE5 LAN test reported about 9 Mbit/s download and 8.55 Mbit/s upload.
+The outgoing interface for that transfer was not independently recorded.
 
 On Windows 2000 SP4 x86 with the BCM43143, version 0.1.0.1 reached the wireless
 adapter and failed to set a 1500-byte lookahead (`NDIS_STATUS_INVALID_LENGTH`).

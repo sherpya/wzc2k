@@ -30,7 +30,8 @@ static DWORD enum_error = ERROR_NO_MORE_ITEMS;
 static struct w2_adapter attached;
 static BOOL mac_ready = TRUE;
 static BOOL other_dongle;
-static unsigned scans;
+static unsigned scans, disassociations, wakes, joins;
+static BOOL radio_off, ap_visible = TRUE;
 static struct w2_bind_history history;
 static BOOL rng_available = TRUE;
 static BOOL WINAPI crypto_random(HCRYPTPROV handle, DWORD length, BYTE *bytes)
@@ -69,7 +70,27 @@ static BOOL WINAPI transport(HANDLE device_handle, DWORD code, LPVOID input, DWO
             SetLastError(ERROR_NOT_SUPPORTED);
             return FALSE;
         }
-        if (r->oid == OID_802_11_ASSOCIATION_INFORMATION) {
+        if (r->oid == OID_802_11_BSSID_LIST) {
+            ULONG entries = !radio_off && ap_visible;
+            memcpy(output, &entries, sizeof(entries));
+            *used = sizeof(entries);
+            if (entries) {
+                NDIS_WLAN_BSSID_EX *e = (void *)((BYTE *)output + *used);
+                ULONG ie_len = sizeof(NDIS_802_11_FIXED_IEs) + sizeof(rsn);
+                ULONG len = (offsetof(NDIS_WLAN_BSSID_EX, IEs) + ie_len + 3) & ~3u;
+                assert(*used + len <= capacity);
+                memset(e, 0, len);
+                e->Length = len;
+                e->IELength = ie_len;
+                e->Ssid.SsidLength = 4;
+                memcpy(e->Ssid.Ssid, "Test", 4);
+                memcpy(e->MacAddress, ap_mac, 6);
+                e->Rssi = -50;
+                e->Privacy = 1;
+                memcpy(e->IEs + sizeof(NDIS_802_11_FIXED_IEs), rsn, sizeof(rsn));
+                *used += len;
+            }
+        } else if (r->oid == OID_802_11_ASSOCIATION_INFORMATION) {
             NDIS_802_11_ASSOCIATION_INFORMATION info = {
                 .Length = sizeof(info), .RequestIELength = sizeof(rsn), .OffsetRequestIEs = sizeof(info)};
             *used = sizeof(info) + sizeof(rsn);
@@ -94,6 +115,23 @@ static BOOL WINAPI transport(HANDLE device_handle, DWORD code, LPVOID input, DWO
         *used = sizeof(media);
     } else if (r->operation == W2_SET && r->oid == OID_802_11_BSSID_LIST_SCAN) {
         ++scans;
+    } else if (r->operation == W2_SET && r->oid == OID_802_11_SSID) {
+        const NDIS_802_11_SSID *ssid = (const void *)(r + 1);
+        assert(length == sizeof(*r) + sizeof(*ssid));
+        if (ssid->SsidLength == sizeof(ssid->Ssid)) {
+            assert(ssid->Ssid[0] == 0x5a);
+            ++wakes;
+        } else {
+            assert(ssid->SsidLength == 4 && !memcmp(ssid->Ssid, "Test", 4));
+            ++joins;
+        }
+        radio_off = FALSE;
+    } else if (r->operation == W2_SET && r->oid == OID_802_11_BSSID) {
+        assert(length == sizeof(*r) + sizeof(ap_mac) && !memcmp(r + 1, ap_mac, sizeof(ap_mac)));
+    } else if (r->operation == W2_SET &&
+               (r->oid == OID_802_11_AUTHENTICATION_MODE || r->oid == OID_802_11_ENCRYPTION_STATUS ||
+                r->oid == OID_802_11_INFRASTRUCTURE_MODE)) {
+        assert(length == sizeof(*r) + sizeof(ULONG));
     } else if (r->operation == W2_RX) {
         assert(incoming_len <= capacity);
         memcpy(output, incoming, incoming_len);
@@ -110,7 +148,8 @@ static BOOL WINAPI transport(HANDLE device_handle, DWORD code, LPVOID input, DWO
         assert(!(removed_slots & bit));
         removed_slots |= bit;
     } else if (r->operation == W2_SET && r->oid == OID_802_11_DISASSOCIATE) {
-        assert(removed_slots == (16u | 2u | 4u));
+        ++disassociations;
+        radio_off = TRUE;
     } else {
         assert(r->operation == W2_SET && r->oid == OID_802_11_ADD_KEY);
         const NDIS_802_11_KEY *k = (const void *)(r + 1);
@@ -200,6 +239,72 @@ static void reconnect_test(void)
     assert(!RegDeleteKeyW(HKEY_CURRENT_USER, test_profile_key));
     puts("Profile replay passed: GUID migration, reattachment, automatic scan and forget.");
 }
+static void scan_after_disconnect_test(void)
+{
+    attached.id = 0;
+    discover();
+    attached.id = 5;
+    discover();
+    struct station *s = &stations[0];
+    struct w2_command_msg cmd = {.command = CMD_CONNECT,
+                                 .version = 2,
+                                 .ssid = "Test",
+                                 .ssid_len = 4,
+                                 .password = "passphrase",
+                                 .password_len = 10};
+    wcscpy(cmd.guid, attached.guid);
+    struct w2_reply result = {0};
+    unsigned leaves = disassociations;
+    radio_off = FALSE;
+    stations_command_bound(&cmd, attached.id, &result);
+    assert(!result.error && s->phase == SEARCH && disassociations == leaves);
+    s->since -= 3000;
+    tick(s);
+    assert(s->phase == JOIN && joins == 1 && !wakes);
+
+    cmd.command = CMD_DISCONNECT;
+    stations_command_bound(&cmd, attached.id, &result);
+    assert(!result.error && !s->want && radio_off && disassociations == leaves + 1);
+    cmd.command = CMD_SCAN;
+    cmd.version = 1;
+    memset(&result, 0, sizeof(result));
+    stations_command_bound(&cmd, 0, &result);
+    assert(!result.error && strstr(result.text, "WPA2-PSK/CCMP  Test") && wakes == 1 && joins == 1);
+    assert(!s->want && s->phase == IDLE);
+
+    /* A restarted service cannot know that its predecessor powered the radio down. */
+    attached.id = 0;
+    discover();
+    attached.id = 6;
+    radio_off = TRUE;
+    cmd.command = CMD_NETWORKS;
+    cmd.version = 2;
+    memset(&result, 0, sizeof(result));
+    stations_command_bound(&cmd, attached.id, &result);
+    assert(!result.error && result.networks.count == 1 && wakes == 2 && joins == 1);
+    assert(result.networks.items[0].security == W2_PERSONAL && !memcmp(result.networks.items[0].ssid, "Test", 4));
+
+    ap_visible = FALSE;
+    cmd.command = CMD_CONNECT;
+    memset(&result, 0, sizeof(result));
+    stations_command_bound(&cmd, attached.id, &result);
+    s->since -= 3000;
+    tick(s);
+    assert(s->phase == RETRY && s->error == ERROR_NOT_FOUND && !radio_off && disassociations == leaves + 1);
+    cmd.version = 1;
+    cmd.command = CMD_STATUS;
+    memset(&result, 0, sizeof(result));
+    stations_command_bound(&cmd, 0, &result);
+    assert(strstr(result.text, "Last failure during: scanning") &&
+           strstr(result.text, "BSSIDs in last connection scan: 0"));
+    ap_visible = TRUE;
+    s->since -= 5000;
+    tick(s);
+    s->since -= 3000;
+    tick(s);
+    assert(s->phase == JOIN && !s->error && joins == 2);
+    puts("Scan replay passed: idle connect, disconnect, CLI scan, tray scan after restart and missing AP retry.");
+}
 int main(void)
 {
     struct station s = {.saved = TRUE, .want = TRUE, .phase = HANDSHAKE};
@@ -259,6 +364,7 @@ int main(void)
     incoming_len = 14 + ApBuildKeyFrame(incoming + 14, flags, counter, nonce, ptk, NULL, wrapped, sizeof(wrapped));
     assert(frames(&s) == 0 && installs == 3 && last_install_after == 4 && group_key[0] == 42);
     assert(leave(&s) == 0 && !s.installed && !s.pairwise_active && !s.group_mask);
+    assert(removed_slots == (16u | 2u | 4u) && disassociations == 1);
     struct w2_command_msg cmd = {.command = CMD_LIST, .version = 1};
     struct w2_reply result = {0};
     device = (HANDLE)(ULONG_PTR)1;
@@ -279,6 +385,7 @@ int main(void)
     stations_command_bound(&cmd, 0, &result);
     assert(result.error == enum_error && strstr(result.text, "Cannot enumerate Wzc2kIo interfaces"));
     reconnect_test();
+    scan_after_disconnect_test();
     puts("Service replay passed: CryptoAPI success/failure, WPA2 replies, key OIDs, group rekey and diagnostics.");
     return 0;
 }
