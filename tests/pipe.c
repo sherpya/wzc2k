@@ -25,9 +25,9 @@ void stations_tick(void)
 }
 void stations_command_bound(const struct w2_command_msg *request, ULONG binding, struct w2_reply *reply)
 {
-    if (request->version == 2 && request->command == CMD_SNAPSHOT) {
+    if (request->version == 2) {
+        assert(request->command == CMD_SNAPSHOT || request->command == CMD_NETWORKS);
         assert(binding == 0);
-        reply->snapshot.count = 0;
         return;
     }
     assert(binding == 0);
@@ -58,14 +58,14 @@ static DWORD WINAPI list(void *unused)
 }
 /* The observation endpoint can return status but cannot change a profile.
  * The server ACL separately restricts connections to interactive users and administrators. */
-static void observer(ULONG command, DWORD expected)
+static void observer(ULONG version, ULONG command, DWORD expected)
 {
     HANDLE p = open_service_pipe(view_name);
     assert(p != INVALID_HANDLE_VALUE);
-    struct w2_gui_request q = {.message = {.version = 2, .command = command}};
+    struct w2_gui_request q = {.message = {.version = version, .command = command}};
     struct w2_reply r;
-    DWORD size;
-    assert(WriteFile(p, &q, sizeof(q), &size, NULL) && size == sizeof(q));
+    DWORD size, length = version == 1 ? sizeof(q.message) : sizeof(q);
+    assert(WriteFile(p, &q, length, &size, NULL) && size == length);
     assert(ReadFile(p, &r, sizeof(r), &size, NULL) && size == sizeof(r));
     assert(r.error == expected);
     BYTE ack = 1;
@@ -102,8 +102,12 @@ int main(void)
     CloseHandle(stalled);
     for (unsigned i = 0; i < 10; ++i)
         list(NULL);
-    observer(CMD_SNAPSHOT, ERROR_SUCCESS);
-    observer(CMD_FORGET, ERROR_ACCESS_DENIED);
+    for (ULONG command = CMD_LIST; command <= CMD_RESUME; ++command) {
+        BOOL allowed = command == CMD_SNAPSHOT || command == CMD_NETWORKS;
+        observer(2, command, allowed ? ERROR_SUCCESS : ERROR_ACCESS_DENIED);
+        if (command <= CMD_FORGET)
+            observer(1, command, ERROR_ACCESS_DENIED);
+    }
     SetEvent(stop);
     assert(WaitForSingleObject(worker, 2000) == WAIT_OBJECT_0);
     DWORD result;
@@ -112,6 +116,6 @@ int main(void)
     CloseHandle(server_pipe);
     CloseHandle(view_pipe);
     CloseHandle(stop);
-    puts("Pipe passed: stalled client, three concurrent lists, ten consecutive lists and service stop.");
+    puts("Pipe passed: client timeouts, concurrent lists, observer permissions for both protocol versions and stop.");
     return 0;
 }
