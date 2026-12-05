@@ -70,3 +70,7 @@ test-tray: $(OUT)/test-tray.exe
 
 $(OUT)/test-tray.exe: tests/tray.c src/tray.c src/trayres.h src/wire.h src/access.h src/client.h $(OUT)/tray.o | $(PKG)
 	$(CC) $(CFLAGS) tests/tray.c $(OUT)/tray.o -lcomctl32 -lshell32 -luser32 -ladvapi32 -o $@
+
+# Read-only diagnostic for Windows 10/11, built separately from the Windows 2000 package.
+$(OUT)/wlan-permissions.exe: tools/wlan-permissions.c | $(PKG)
+	$(CC) -std=c99 -Os -Wall -Wextra -s $< -lwlanapi -o $@

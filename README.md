@@ -26,12 +26,20 @@ Uninstalling wzc2k restores the previous settings and restarts `WZCSVC` if it wa
    SSIDs up to 32 bytes. Use `wzc2k --interface "{adapter-guid}" connect "your SSID"` if necessary.
 4. Use `wzc2k status` to see association, WPA2 authentication, IPv4 configuration and last error.
    A connect request returns before authentication completes. Status reports errors as Win32 codes.
+   If a manual connection reaches the access point but association or WPA2 authentication fails,
+   the service stops that attempt. Error 1460 means the reported stage timed out. Check the
+   passphrase if WPA2 timed out, then choose **Connect** again. A previously saved password
+   is replaced only after the new password authenticates successfully.
    Verify the DHCP server and gateway with `ipconfig /all`. Disable the VM's emulated Ethernet
    adapter for a Wi-Fi-only LAN test.
-5. `wzc2k disconnect` ends the current session. A successful connection saves one preferred network
-   per adapter for automatic reconnection after service startup or reinsertion. `wzc2k forget`
-   disconnects and removes its saved profile. Run forget before disconnecting the adapter if the
-   credential should be removed.
+5. A successful manual connection puts that network first in the adapter's saved list.
+   Use `wzc2k profiles` to see the preference order and `wzc2k prefer "your SSID"` to move a network
+   to the top. `wzc2k use "your SSID"` connects with its saved credential. To replace the password,
+   run `wzc2k connect "your SSID"` and enter the new one. It replaces the old credential after
+   successful authentication. `wzc2k disconnect` suspends reconnection until the next manual
+   connection, service restart or adapter reinsertion. `wzc2k forget "your SSID"` removes one
+   network. Omitting the SSID selects the current network. Removing an inactive entry preserves
+   the connection. Removing the active entry allows another saved network to connect.
 6. Run `wzc2k-setup.exe uninstall` from the extracted directory. Setup removes the service and NetTrans
    component. It preserves saved
    profiles for a subsequent install. After an interrupted setup, run uninstall to finish restoring.
@@ -39,9 +47,12 @@ Uninstalling wzc2k restores the previous settings and restarts `WZCSVC` if it wa
    `%SystemRoot%\setupapi.log`.
 
 The tray, CLI and service install under `%SystemRoot%\System32`. The LocalSystem service owns the EAPOL
-session. Interactive users can view adapter status and scan results. The service accepts configuration changes
-only on its separate administrator-only named pipe. Saved PMKs use DPAPI in the
-service account's context. The standalone NDIS 5.0 protocol binds to Ethernet-style wireless
+session. Local interactive users can manage the shared profiles for each adapter. Local administrators can
+explicitly display a saved passphrase with `wzc2k show-key "your SSID"`. Setup restricts the profile
+store to Administrators and LocalSystem. The service encrypts its contents using DPAPI under LocalSystem.
+On upgrade, the service drops profiles with missing passphrases or invalid records. Other valid
+networks on the same adapter keep their credentials and priority. Reconnect once with the
+passphrase to save a discarded network again. The standalone NDIS 5.0 protocol binds to Ethernet-style wireless
 miniports, passes only Wi-Fi configuration OIDs and EtherType 0x888e frames, and leaves IP traffic
 with the normal Windows TCP/IP stack. XP SP3 x86 supports the same test procedure.
 
@@ -51,19 +62,27 @@ to the separate Wzc2kIo protocol. If none are available, it reports how many tim
 NDIS called the bind handler and shows up to eight recent adapters, steps and NDIS
 status codes. Zero callbacks means NDIS has not called the handler since driver load.
 
-On classic NDIS miniports, disconnecting can power down the radio. When a new scan
-needs to wake it, the service sets a random 32-byte SSID before requesting the scan.
+On classic NDIS miniports, disconnecting can power down the radio. The service first
+requests a normal scan, which wakes the BCM43143. If an idle miniport rejects the scan
+or returns an empty list, the service sets a random 32-byte SSID and retries once.
 The saved network remains available for the next connection. If a connection search
 reports error 1168, run `wzc2k status` before disconnecting. It reports how many
 BSSIDs the service saw and how many advertised the requested SSID. Connecting
 requires an entry with a compatible WPA2-Personal/CCMP RSN element.
 
+## Which network connects automatically?
+
+Each adapter remembers up to 32 WPA2-Personal/AES networks. At startup, reinsertion or loss of the current
+connection, the service chooses the first available compatible network in the saved order. If several
+access points advertise that SSID with compatible security, it selects the strongest signal in the scan.
+During automatic reconnection, an association or authentication failure lets the service try lower-priority networks. Changing the
+order leaves an established connection running. At the limit, forget an entry before adding another.
+
 ## Wireless tray
 
-Version 0.2.0.0 starts `wzc2ktray.exe` in the installing user's interactive session and registers
-it for subsequent logons. To update a 0.1.0.4 installation, extract the full new package into a
+Setup registers `wzc2ktray.exe` for interactive logons. It also starts the tray immediately when setup and the desktop shell share a logon session. To update a 0.1.0.4 installation, extract the full new package into a
 local directory and run `wzc2k-setup.exe install` from that directory as an administrator.
-The existing service is stopped for the update and saved networks are retained. The tray uses
+Setup stops the existing service for the update. The tray uses
 the new service's structured status replies. Older command-line clients can still use the service.
 
 The icon appears when the service binds a wireless adapter and disappears when the last one is
@@ -73,7 +92,13 @@ opens **Wireless Connection Status** when the radio is associated and **Wireless
 Use **View wireless networks** in the status window, the icon's shortcut menu, or `wzc2ktray.exe`
 to open the list at any time. With more than one adapter, use the drop-down list.
 **Refresh** updates the scan. Select a named WPA2-Personal/AES network and click **Connect**.
-**Status** shows radio association, WPA2 progress and IPv4. The icon's shortcut menu also offers
+The **Saved** column marks remembered networks. Right-click a network or press **Shift+F10** on its
+row to connect. A saved network also offers **Move to first**, **Change password**, **Forget network**
+and, for administrators, **Show passphrase**. The active network offers **Disconnect**.
+The password prompt starts masked. Click the eye, or tab to it and press Space, to toggle the text
+you are typing. Open **Saved networks** to use a profile, move it to the top, forget it or replace its
+password. Administrators can also choose **Show passphrase**. Saved networks remain listed while
+out of range. **Status** shows radio association, WPA2 progress and IPv4. The icon's shortcut menu also offers
 **Disconnect** and **Forget network**. Closing the window or exiting the tray leaves the service running.
 
 The **Language** menu offers English, Italian and the system UI language. The system setting uses
@@ -91,12 +116,9 @@ For guests running a test build older than 0.1.0.4, uninstall the old package fr
 its extracted directory, restart if requested, then install the full current package.
 The miniport and firmware can stay installed.
 
-Since version 0.1.0.4 the service stores the protected profile under the BCM43143 firmware MAC.
-Keep using the current Windows GUID for `--interface`. The service migrates the
-previous GUID's profile when it sees that GUID again. If Windows has already
-assigned another GUID and `status` shows `Saved profile: no`, connect once to
-save the profile under the new MAC-based ID. After reattachment, compare
-`Profile ID` and check for `WPA2: authenticated` without running `connect`.
+The service stores profiles under the adapter MAC and accepts the current Windows GUID for
+`--interface`. It removes obsolete GUID-named registry values at startup. After reattachment,
+compare `Profile ID` and check for `WPA2: authenticated` without running `connect`.
 
 ## Build on Linux
 

@@ -47,7 +47,10 @@ static DWORD finish_io(HANDLE pipe, HANDLE stop, OVERLAPPED *op, BOOL immediate,
         stations_tick();
     }
 }
-static void transaction(HANDLE pipe, HANDLE stop, OVERLAPPED *op, BOOL observe)
+enum endpoint_role { MANAGEMENT, OBSERVATION, KEY_READER };
+static const WCHAR management_acl[] = L"O:SYD:(D;;GA;;;NU)(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00120183;;;IU)";
+static const WCHAR key_acl[] = L"O:SYD:(D;;GA;;;NU)(A;;GA;;;SY)(A;;GA;;;BA)";
+static void transaction(HANDLE pipe, HANDLE stop, OVERLAPPED *op, enum endpoint_role role)
 {
     struct w2_gui_request command = {0};
     struct w2_reply reply = {0};
@@ -58,7 +61,9 @@ static void transaction(HANDLE pipe, HANDLE stop, OVERLAPPED *op, BOOL observe)
         ULONG version = command.message.version;
         if (!((version == 1 && size == sizeof(command.message)) || (version == 2 && size == sizeof(command))))
             reply.error = ERROR_INVALID_DATA;
-        else if (observe &&
+        else if ((role == KEY_READER) != (command.message.command == CMD_SHOW_KEY))
+            reply.error = ERROR_ACCESS_DENIED;
+        else if (role == OBSERVATION &&
                  (version != 2 || (command.message.command != CMD_SNAPSHOT && command.message.command != CMD_NETWORKS)))
             reply.error = ERROR_ACCESS_DENIED;
         else
@@ -73,6 +78,7 @@ static void transaction(HANDLE pipe, HANDLE stop, OVERLAPPED *op, BOOL observe)
         ok = ReadFile(pipe, &ack, 1, &size, op);
         finish_io(pipe, stop, op, ok, &size, 2000);
     }
+    SecureZeroMemory(&reply, sizeof(reply));
 }
 static DWORD listen_pipe(HANDLE pipe, OVERLAPPED *op, BOOL *waiting)
 {
@@ -90,15 +96,14 @@ static DWORD listen_pipe(HANDLE pipe, OVERLAPPED *op, BOOL *waiting)
     SetEvent(op->hEvent);
     return ERROR_SUCCESS;
 }
-/* The kernel checks the administrative endpoint's DACL. The observation endpoint
- * only accepts the two named read operations, regardless of the caller's identity. */
-static DWORD serve(HANDLE control, HANDLE view, HANDLE stop)
+/* Each pipe has a fixed role. Clients cannot request a different role in a message. */
+static DWORD serve(HANDLE control, HANDLE view, HANDLE keys, HANDLE stop)
 {
-    HANDLE pipes[] = {control, view}, events[] = {stop, NULL, NULL};
-    OVERLAPPED ops[2] = {0};
-    BOOL waiting[2] = {0};
+    HANDLE pipes[] = {control, view, keys}, events[] = {stop, NULL, NULL, NULL};
+    OVERLAPPED ops[ARRAYSIZE(pipes)] = {0};
+    BOOL waiting[ARRAYSIZE(pipes)] = {0};
     DWORD error = ERROR_SUCCESS, size;
-    for (size_t i = 0; i < 2; ++i) {
+    for (size_t i = 0; i < ARRAYSIZE(pipes); ++i) {
         events[i + 1] = ops[i].hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
         if (!events[i + 1]) {
             error = GetLastError();
@@ -109,7 +114,7 @@ static DWORD serve(HANDLE control, HANDLE view, HANDLE stop)
             break;
     }
     while (!error) {
-        DWORD wait = WaitForMultipleObjects(3, events, FALSE, 40);
+        DWORD wait = WaitForMultipleObjects(ARRAYSIZE(events), events, FALSE, 40);
         if (wait == WAIT_OBJECT_0)
             break;
         if (wait == WAIT_FAILED) {
@@ -118,20 +123,20 @@ static DWORD serve(HANDLE control, HANDLE view, HANDLE stop)
         }
         if (wait != WAIT_TIMEOUT) {
             unsigned i = wait - WAIT_OBJECT_0 - 1;
-            if (i >= 2) {
+            if (i >= ARRAYSIZE(pipes)) {
                 error = ERROR_INVALID_DATA;
                 break;
             }
             BOOL connected = !waiting[i] || GetOverlappedResult(pipes[i], ops + i, &size, FALSE);
             waiting[i] = FALSE;
             if (connected)
-                transaction(pipes[i], stop, ops + i, i == 1);
+                transaction(pipes[i], stop, ops + i, (enum endpoint_role)i);
             DisconnectNamedPipe(pipes[i]);
             error = listen_pipe(pipes[i], ops + i, waiting + i);
         }
         stations_tick();
     }
-    for (size_t i = 0; i < 2; ++i) {
+    for (size_t i = 0; i < ARRAYSIZE(pipes); ++i) {
         if (waiting[i]) {
             CancelIo(pipes[i]);
             GetOverlappedResult(pipes[i], ops + i, &size, TRUE);
@@ -160,7 +165,7 @@ static void WINAPI run(DWORD argc, LPWSTR *argv)
 {
     (void)argc;
     (void)argv;
-    HANDLE view = INVALID_HANDLE_VALUE;
+    HANDLE view = INVALID_HANDLE_VALUE, keys = INVALID_HANDLE_VALUE;
     DWORD err = 0;
     state.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
     stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -175,18 +180,22 @@ static void WINAPI run(DWORD argc, LPWSTR *argv)
         return;
     }
     report(SERVICE_START_PENDING, 0);
-    HANDLE pipe = endpoint(W2_PIPE, L"O:SYD:(D;;GA;;;NU)(A;;GA;;;SY)(A;;GA;;;BA)");
+    HANDLE pipe = endpoint(W2_PIPE, management_acl);
     if (pipe != INVALID_HANDLE_VALUE)
-        view = endpoint(W2_VIEW_PIPE, L"O:SYD:(D;;GA;;;NU)(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00120183;;;IU)");
-    if (view == INVALID_HANDLE_VALUE) {
+        view = endpoint(W2_VIEW_PIPE, management_acl);
+    if (view != INVALID_HANDLE_VALUE)
+        keys = endpoint(W2_KEY_PIPE, key_acl);
+    if (keys == INVALID_HANDLE_VALUE) {
         err = GetLastError();
         goto finish;
     }
     stations_start();
     report(SERVICE_RUNNING, 0);
-    err = serve(pipe, view, stop_event);
+    err = serve(pipe, view, keys, stop_event);
     stations_stop();
 finish:
+    if (keys != INVALID_HANDLE_VALUE)
+        CloseHandle(keys);
     if (view != INVALID_HANDLE_VALUE)
         CloseHandle(view);
     if (pipe != INVALID_HANDLE_VALUE)

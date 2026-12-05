@@ -5,6 +5,8 @@
 #include "trayres.h"
 LANGUAGE LANG_NEUTRAL, SUBLANG_NEUTRAL
 IDI_WIRELESS ICON "wireless.ico"
+IDI_EYE ICON "eye.ico"
+IDI_EYE_OFF ICON "eye-off.ico"
 IDI_IDLE ICON "idle.ico"
 IDI_BUSY ICON "busy.ico"
 IDI_WIFI_ERROR ICON "error.ico"
@@ -66,9 +68,32 @@ FONT 8, "MS Shell Dlg"
 BEGIN
     LTEXT "", IDC_SSID, 7, 7, 210, 14, SS_NOPREFIX
     LTEXT "", IDC_KEY_LABEL, 7, 28, 62, 10
-    EDITTEXT IDC_KEY, 70, 25, 147, 14, ES_PASSWORD | ES_AUTOHSCROLL
+    EDITTEXT IDC_KEY, 70, 25, 124, 14, ES_PASSWORD | ES_AUTOHSCROLL
+    CONTROL "", IDC_REVEAL_TYPED, "Button", BS_AUTOCHECKBOX | BS_PUSHLIKE | BS_ICON | WS_TABSTOP, 197, 24, 20, 16
     DEFPUSHBUTTON "", IDOK, 101, 61, 58, 14
     PUSHBUTTON "", IDCANCEL, 162, 61, 55, 14
+END
+
+IDD_PROFILES DIALOGEX 0, 0, 250, 140
+STYLE DS_SETFONT | DS_CENTER | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "wzc2k"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    LISTBOX IDC_PROFILE_LIST, 7, 7, 141, 103, LBS_NOTIFY | WS_BORDER | WS_VSCROLL | WS_TABSTOP
+    PUSHBUTTON "", IDC_PREFER, 153, 7, 90, 14
+    PUSHBUTTON "", IDC_CONNECT, 153, 26, 90, 14
+    PUSHBUTTON "", IDC_CHANGE_KEY, 153, 45, 90, 14
+    PUSHBUTTON "", IDC_SHOW_KEY, 153, 64, 90, 14
+    PUSHBUTTON "", IDC_FORGET, 153, 83, 90, 14
+    DEFPUSHBUTTON "", IDCANCEL, 192, 119, 51, 14
+END
+IDD_SHOW_KEY DIALOGEX 0, 0, 238, 68
+STYLE DS_SETFONT | DS_CENTER | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "wzc2k"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    EDITTEXT IDC_KEY, 7, 10, 224, 14, ES_READONLY | ES_AUTOHSCROLL
+    DEFPUSHBUTTON "", IDOK, 180, 46, 51, 14
 END
 
 LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
@@ -107,11 +132,20 @@ BEGIN
     S_HIDDEN "(Hidden network)"
     S_STATUS "&Status"
     S_EXIT "E&xit"
-    S_ADMIN "An administrator can change the wireless connection."
+    S_PROFILES "Saved &networks"
+    S_PREFER "Move to &first"
+    S_CHANGE_KEY "Change &password"
+    S_SHOW_KEY "Show passph&rase"
+    S_REVEAL_TYPED "Show password"
+    S_MASK_TYPED "Hide password"
+    S_PROFILES_TITLE "Saved networks"
+    S_SAVED_COLUMN "Saved"
     S_UNSUPPORTED "This driver does not advertise WPA2-Personal/AES."
-    S_REMOVE "Forget the saved network for this adapter?"
+    S_REMOVE "Forget the saved network \"%ls\"?"
     S_ERROR "Error"
     S_KEY_FAIL "WPA2 authentication failed. Check the network key."
+    S_AUTH_INCOMPLETE "WPA2 authentication did not finish. Check the password and choose Connect to try again."
+    S_JOIN_TIMEOUT "Association with the access point timed out. Choose Connect to try again."
     S_LOADING "Reading wireless status…"
     S_PROFILE_ERROR "Could not access the saved profile"
     S_SAVED "Saved network"
@@ -168,11 +202,20 @@ BEGIN
     S_HIDDEN "(Rete nascosta)"
     S_STATUS "&Stato"
     S_EXIT "&Esci"
-    S_ADMIN "Solo un amministratore può modificare la connessione."
+    S_PROFILES "&Reti salvate"
+    S_PREFER "Sposta al &primo posto"
+    S_CHANGE_KEY "Cambia pass&word"
+    S_SHOW_KEY "Mostra pass&word"
+    S_REVEAL_TYPED "Mostra password"
+    S_MASK_TYPED "Nascondi password"
+    S_PROFILES_TITLE "Reti salvate"
+    S_SAVED_COLUMN "Salvata"
     S_UNSUPPORTED "Il driver non dichiara il supporto per WPA2-Personal/AES."
-    S_REMOVE "Dimenticare la rete salvata per questa scheda?"
+    S_REMOVE "Dimenticare la rete salvata \"%ls\"?"
     S_ERROR "Errore"
     S_KEY_FAIL "Autenticazione WPA2 fallita. Verificare la chiave di rete."
+    S_AUTH_INCOMPLETE "Autenticazione WPA2 incompleta. Verificare la password e scegliere Connetti per riprovare."
+    S_JOIN_TIMEOUT "Tempo scaduto durante l'associazione al punto di accesso. Scegliere Connetti per riprovare."
     S_LOADING "Lettura dello stato wireless…"
     S_PROFILE_ERROR "Impossibile accedere al profilo salvato"
     S_SAVED "Rete salvata"

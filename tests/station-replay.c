@@ -31,7 +31,7 @@ static struct w2_adapter attached;
 static BOOL mac_ready = TRUE;
 static BOOL other_dongle;
 static unsigned scans, disassociations, wakes, joins;
-static BOOL radio_off, ap_visible = TRUE;
+static BOOL radio_off, ap_visible = TRUE, extra_networks, media_connected, fail_disassociate, scan_wakes_radio;
 static struct w2_bind_history history;
 static BOOL rng_available = TRUE;
 static BOOL WINAPI crypto_random(HCRYPTPROV handle, DWORD length, BYTE *bytes)
@@ -71,10 +71,10 @@ static BOOL WINAPI transport(HANDLE device_handle, DWORD code, LPVOID input, DWO
             return FALSE;
         }
         if (r->oid == OID_802_11_BSSID_LIST) {
-            ULONG entries = !radio_off && ap_visible;
+            ULONG entries = radio_off || !ap_visible ? 0 : extra_networks ? 3 : 1;
             memcpy(output, &entries, sizeof(entries));
             *used = sizeof(entries);
-            if (entries) {
+            for (ULONG i = 0; i < entries; ++i) {
                 NDIS_WLAN_BSSID_EX *e = (void *)((BYTE *)output + *used);
                 ULONG ie_len = sizeof(NDIS_802_11_FIXED_IEs) + sizeof(rsn);
                 ULONG len = (offsetof(NDIS_WLAN_BSSID_EX, IEs) + ie_len + 3) & ~3u;
@@ -83,9 +83,10 @@ static BOOL WINAPI transport(HANDLE device_handle, DWORD code, LPVOID input, DWO
                 e->Length = len;
                 e->IELength = ie_len;
                 e->Ssid.SsidLength = 4;
-                memcpy(e->Ssid.Ssid, "Test", 4);
+                memcpy(e->Ssid.Ssid, i == 1 ? "Home" : "Test", 4);
                 memcpy(e->MacAddress, ap_mac, 6);
-                e->Rssi = -50;
+                e->Rssi = i == 1 ? -33 : i == 2 ? -40 : -50;
+                e->MacAddress[5] += i;
                 e->Privacy = 1;
                 memcpy(e->IEs + sizeof(NDIS_802_11_FIXED_IEs), rsn, sizeof(rsn));
                 *used += len;
@@ -109,12 +110,14 @@ static BOOL WINAPI transport(HANDLE device_handle, DWORD code, LPVOID input, DWO
             *used = 6;
         }
     } else if (r->operation == W2_MEDIA) {
-        struct w2_media media = {0};
+        struct w2_media media = {.connected = media_connected};
         assert(capacity == sizeof(media));
         memcpy(output, &media, sizeof(media));
         *used = sizeof(media);
     } else if (r->operation == W2_SET && r->oid == OID_802_11_BSSID_LIST_SCAN) {
         ++scans;
+        if (scan_wakes_radio)
+            radio_off = FALSE;
     } else if (r->operation == W2_SET && r->oid == OID_802_11_SSID) {
         const NDIS_802_11_SSID *ssid = (const void *)(r + 1);
         assert(length == sizeof(*r) + sizeof(*ssid));
@@ -149,7 +152,12 @@ static BOOL WINAPI transport(HANDLE device_handle, DWORD code, LPVOID input, DWO
         removed_slots |= bit;
     } else if (r->operation == W2_SET && r->oid == OID_802_11_DISASSOCIATE) {
         ++disassociations;
+        media_connected = FALSE;
         radio_off = TRUE;
+        if (fail_disassociate) {
+            SetLastError(ERROR_GEN_FAILURE);
+            return FALSE;
+        }
     } else {
         assert(r->operation == W2_SET && r->oid == OID_802_11_ADD_KEY);
         const NDIS_802_11_KEY *k = (const void *)(r + 1);
@@ -181,24 +189,35 @@ static void reconnect_test(void)
     struct profile original = {.version = 1, .ssid = {.SsidLength = 4, .Ssid = "Test"}, .pmk = {3, 5, 7}};
     struct station old = {.profile = original};
     wcscpy(old.adapter.guid, a);
-    DATA_BLOB plain = {sizeof(original), (BYTE *)&original}, cipher = {0};
+    DATA_BLOB plain = {offsetof(struct profile, password_len), (BYTE *)&original}, cipher = {0};
     assert(CryptProtectData(&plain, L"wzc2k", NULL, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &cipher));
     assert(!RegSetValueExW(registry, a, 0, REG_BINARY, cipher.pbData, cipher.cbData));
 
-    /* A new GUID alone must not claim another interface's legacy profile. */
     attached.id = 1;
     wcscpy(attached.guid, b);
+    discard_guid_profiles();
+    assert(RegQueryValueExW(registry, a, NULL, NULL, NULL, NULL) == ERROR_FILE_NOT_FOUND);
+    assert(!RegSetValueExW(registry, L"MAC-020000000002", 0, REG_BINARY, cipher.pbData, cipher.cbData));
     discover();
-    assert(stations[0].phase == IDLE && !stations[0].saved && !stations[0].profile_error);
+    assert(!stations[0].saved && !stations[0].want && !stations[0].load_pending && !stations[0].profile_error);
+    assert(RegQueryValueExW(registry, stations[0].profile_id, NULL, NULL, NULL, NULL) == ERROR_FILE_NOT_FOUND);
+    /* A current list can contain a valid profile next to a previously migrated PMK-only entry. */
+    struct profile_list mixed = {.version = 2, .count = 2};
+    mixed.items[0] = original;
+    original.password_len = 8;
+    memcpy(original.password, "testpass", 8);
+    mixed.items[1] = original;
+    DATA_BLOB input = {offsetof(struct profile_list, items) + 2 * sizeof(original), (BYTE *)&mixed}, encrypted = {0};
+    assert(CryptProtectData(&input, NULL, NULL, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &encrypted));
+    assert(!RegSetValueExW(registry, stations[0].profile_id, 0, REG_BINARY, encrypted.pbData, encrypted.cbData));
+    LocalFree(encrypted.pbData);
     attached.id = 0;
     discover();
-    /* Migrate the matching old GUID, then simulate another removal and new GUID.
-     * Discovery and polling alone must restart the connection. */
     wcscpy(attached.guid, a);
     attached.id = 2;
     discover();
-    assert(stations[0].saved && stations[0].want && !memcmp(&stations[0].profile, &original, sizeof(original)));
-    assert(RegQueryValueExW(registry, a, NULL, NULL, NULL, NULL) == ERROR_FILE_NOT_FOUND);
+    assert(stations[0].saved && stations[0].want && stations[0].known.count == 1 &&
+           !memcmp(&stations[0].profile, &original, sizeof(original)));
     attached.id = 0;
     discover();
     wcscpy(attached.guid, b);
@@ -229,15 +248,60 @@ static void reconnect_test(void)
     view.command = CMD_FORGET;
     stations_command_bound(&view, 3, &reply);
     assert(reply.error == ERROR_DEVICE_NOT_CONNECTED && stations[0].saved);
-    assert(!profiles(stations, PROFILE_SAVE));
-    /* Forget must prevent another historical GUID from reviving a credential. */
+    assert(!profiles(stations, PROFILE_SAVE, &stations->profile.ssid));
+    struct station *s = stations;
+    s->profile = (struct profile){
+        .version = 1, .ssid = {.SsidLength = 4, .Ssid = "Home"}, .password_len = 8, .password = "onlytest"};
+    assert(!profiles(s, PROFILE_SAVE, &s->profile.ssid));
+    assert(!profiles(&old, PROFILE_LOAD, NULL) && old.known.count == 2);
+    assert(!memcmp(old.profile.password, "onlytest", 8));
+    struct w2_command_msg cmd = {.version = 1, .command = CMD_PROFILES};
+    struct w2_reply output = {0};
+    stations_command_bound(&cmd, 0, &output);
+    assert(!output.error && !strcmp(output.text, "1. Home\n2. Test\n"));
+    radio_off = FALSE;
+    extra_networks = TRUE;
+    s->automatic = TRUE;
+    assert(!networks(s, NULL, NULL) && s->profile.ssid.Ssid[0] == 'H');
+    cmd.command = CMD_PREFER;
+    cmd.ssid_len = 4;
+    memcpy(cmd.ssid, "Test", 4);
+    stations_command_bound(&cmd, 0, &output);
+    assert(!output.error && !profiles(&old, PROFILE_LOAD, NULL) && old.profile.ssid.Ssid[0] == 'T');
+    assert(!networks(s, NULL, NULL) && s->profile.ssid.Ssid[0] == 'T' && s->rssi == -40 && s->ap[5] == ap_mac[5] + 2);
+    s->skip = 1;
+    assert(!networks(s, NULL, NULL) && s->profile.ssid.Ssid[0] == 'H');
+    s->skip = 0;
+    assert(!networks(s, NULL, NULL) && s->profile.ssid.Ssid[0] == 'T');
+    struct w2_networks rows = {0};
+    assert(!networks(s, NULL, &rows) && rows.count == 2 && rows.items[0].saved && rows.items[1].saved);
+    cmd.command = CMD_SHOW_KEY;
+    memset(&output, 0, sizeof(output));
+    stations_command_bound(&cmd, 0, &output);
+    assert(!output.error && !strcmp(output.text, "testpass\n"));
+    memcpy(cmd.ssid, "Home", 4);
+    memset(&output, 0, sizeof(output));
+    stations_command_bound(&cmd, 0, &output);
+    assert(!output.error && !strcmp(output.text, "onlytest\n"));
+    cmd.command = CMD_FORGET;
+    enum phase before = s->phase;
+    memset(&output, 0, sizeof(output));
+    stations_command_bound(&cmd, 0, &output);
+    assert(!output.error && s->phase == before && s->want && s->known.count == 1);
+    assert(!profiles(&old, PROFILE_LOAD, NULL) && old.known.count == 1 && old.known.items[0].ssid.Ssid[0] == 'T');
+    extra_networks = FALSE;
+    /* Removing the last valid record deletes the MAC value. GUID values are never loaded. */
     assert(!RegSetValueExW(registry, a, 0, REG_BINARY, cipher.pbData, cipher.cbData));
-    assert(!profiles(stations, PROFILE_FORGET));
-    assert(profiles(&old, PROFILE_LOAD) == ERROR_FILE_NOT_FOUND);
+    assert(!profiles(stations, PROFILE_FORGET, &stations->profile.ssid));
+    assert(profiles(&old, PROFILE_LOAD, NULL) == ERROR_FILE_NOT_FOUND);
+    DWORD garbage = 0;
+    assert(!RegSetValueExW(registry, old.profile_id, 0, REG_BINARY, (BYTE *)&garbage, sizeof(garbage)));
+    assert(profiles(&old, PROFILE_LOAD, NULL) == ERROR_FILE_NOT_FOUND);
+    assert(RegQueryValueExW(registry, old.profile_id, NULL, NULL, NULL, NULL) == ERROR_FILE_NOT_FOUND);
     LocalFree(cipher.pbData);
     RegCloseKey(registry);
     assert(!RegDeleteKeyW(HKEY_CURRENT_USER, test_profile_key));
-    puts("Profile replay passed: GUID migration, reattachment, automatic scan and forget.");
+    puts("Profile replay passed: obsolete and mixed profiles, priority, reattachment and forget.");
 }
 static void scan_after_disconnect_test(void)
 {
@@ -303,7 +367,114 @@ static void scan_after_disconnect_test(void)
     s->since -= 3000;
     tick(s);
     assert(s->phase == JOIN && !s->error && joins == 2);
+    assert(!profiles(s, PROFILE_SAVE, &s->profile.ssid));
+    s->saved = TRUE;
+    s->phase = ONLINE;
+    s->scan_radio = SCAN_READY;
+    s->radio = media_connected = TRUE;
+    scan_wakes_radio = TRUE;
+    fail_disassociate = TRUE;
+    cmd.command = CMD_FORGET;
+    memset(&result, 0, sizeof(result));
+    stations_command_bound(&cmd, 0, &result);
+    assert(!result.error && !s->want && !s->saved && !s->known.count && radio_off && !s->radio);
+    cmd.command = CMD_CONNECT;
+    stations_command_bound(&cmd, 0, &result);
+    assert(!result.error && s->phase == SEARCH && !radio_off && wakes == 2);
+    s->since -= 3000;
+    tick(s);
+    assert(s->phase == JOIN && !s->error && joins == 3);
+    fail_disassociate = FALSE;
+    HKEY registry;
+    if (!RegOpenKeyExW(HKEY_CURRENT_USER, test_profile_key, 0, KEY_QUERY_VALUE, &registry)) {
+        RegCloseKey(registry);
+        assert(!RegDeleteKeyW(HKEY_CURRENT_USER, test_profile_key));
+    }
     puts("Scan replay passed: idle connect, disconnect, CLI scan, tray scan after restart and missing AP retry.");
+}
+static void manual_timeout_test(void)
+{
+    attached.id = 0;
+    discover();
+    attached.id = 7;
+    discover();
+    struct station *s = stations;
+    struct w2_command_msg cmd = {
+        .command = CMD_CONNECT, .version = 1, .ssid = "Test", .ssid_len = 4, .password = "original", .password_len = 8};
+    struct w2_reply result = {0};
+    stations_command_bound(&cmd, 0, &result);
+    assert(!result.error && !profiles(s, PROFILE_SAVE, &s->profile.ssid));
+
+    memcpy(cmd.password, "mistyped", 8);
+    stations_command_bound(&cmd, 0, &result);
+    assert(!result.error && s->phase == SEARCH && !s->saved);
+    s->since -= 3000;
+    tick(s);
+    assert(s->phase == JOIN);
+    media_connected = TRUE;
+    tick(s);
+    assert(s->phase == HANDSHAKE);
+    BYTE counter[8] = {0}, nonce[32] = {1};
+    counter[7] = 1;
+    memcpy(incoming, s->local, 6);
+    memcpy(incoming + 6, s->ap, 6);
+    incoming[12] = 0x88;
+    incoming[13] = 0x8e;
+    unsigned flags = KEYINFO_VER_HMAC_SHA1_AES | KEYINFO_KEY_TYPE | KEYINFO_KEY_ACK;
+    unsigned m1 = 14 + ApBuildKeyFrame(incoming + 14, flags, counter, nonce, NULL, NULL, NULL, 0);
+    unsigned before_tx = transmits, before_keys = installs;
+    incoming_len = m1;
+    tick(s); /* The AP receives M2 and never sends M3. */
+    assert(transmits == before_tx + 1 && s->phase == HANDSHAKE);
+    s->since -= 15001;
+    tick(s);
+    assert(!s->want && s->phase == IDLE && s->failed_phase == HANDSHAKE && s->error == ERROR_TIMEOUT);
+    assert(!s->profile.password_len && !memcmp(s->profile.pmk, (BYTE[32]){0}, 32) && installs == before_keys);
+    unsigned attempts = joins, searches = scans;
+    s->since -= 60000;
+    tick(s);
+    cmd.command = CMD_STATUS;
+    memset(&result, 0, sizeof(result));
+    stations_command_bound(&cmd, 0, &result);
+    assert(strstr(result.text, "Last error: 1460") && strstr(result.text, "Check the passphrase"));
+    assert(s->phase == IDLE && joins == attempts && scans == searches);
+    assert(s->known.count == 1 && !memcmp(s->known.items[0].password, "original", 8));
+
+    cmd.command = CMD_RESUME; /* An explicit use of a saved profile also stops on association timeout. */
+    stations_command_bound(&cmd, 0, &result);
+    s->since -= 3000;
+    tick(s);
+    assert(s->phase == JOIN && s->saved);
+    s->since -= 16001;
+    tick(s);
+    assert(s->phase == IDLE && !s->want && s->failed_phase == JOIN && s->error == ERROR_TIMEOUT);
+
+    cmd.command = CMD_CONNECT;
+    memcpy(cmd.password, "original", 8);
+    stations_command_bound(&cmd, 0, &result);
+    s->since -= 3000;
+    tick(s);
+    media_connected = TRUE;
+    tick(s);
+    assert(s->phase == HANDSHAKE && !s->error);
+    incoming_len = m1;
+    tick(s);
+    BYTE ptk[48], wrapped[32], kde[24] = {221, 22, 0, 15, 172, 1, 1, 0};
+    RsnaDerivePtk(s->known.items[0].pmk, s->ap, s->local, nonce, reply + 14 + EAPOL_HDR_LEN + KEYDESC_OFF_NONCE, ptk,
+                  sizeof(ptk));
+    RsnaAesWrap(ptk + 16, 128, kde, 3, wrapped);
+    counter[7]++;
+    flags |= KEYINFO_KEY_MIC | KEYINFO_INSTALL | KEYINFO_SECURE | KEYINFO_ENCRYPTED_DATA;
+    incoming_len = 14 + ApBuildKeyFrame(incoming + 14, flags, counter, nonce, ptk, NULL, wrapped, sizeof(wrapped));
+    tick(s);
+    assert(s->phase == ONLINE && s->automatic && s->saved && installs == before_keys + 2);
+    /* Once authenticated, a transient loss can still start an automatic reconnect. */
+    media_connected = FALSE;
+    removed_slots = 0;
+    tick(s);
+    assert(s->phase == RETRY && s->want);
+    assert(!RegDeleteKeyW(HKEY_CURRENT_USER, test_profile_key));
+    puts("Manual connection replay passed: WPA2 silence, association timeout, password correction and reconnect.");
 }
 int main(void)
 {
@@ -363,6 +534,14 @@ int main(void)
     flags &= ~(KEYINFO_KEY_TYPE | KEYINFO_INSTALL);
     incoming_len = 14 + ApBuildKeyFrame(incoming + 14, flags, counter, nonce, ptk, NULL, wrapped, sizeof(wrapped));
     assert(frames(&s) == 0 && installs == 3 && last_install_after == 4 && group_key[0] == 42);
+    media_connected = TRUE;
+    /* A fresh pairwise handshake gets its own deadline after a long-lived connection. */
+    s.since -= 60000;
+    counter[7]++;
+    flags = KEYINFO_VER_HMAC_SHA1_AES | KEYINFO_KEY_TYPE | KEYINFO_KEY_ACK;
+    incoming_len = 14 + ApBuildKeyFrame(incoming + 14, flags, counter, nonce, NULL, NULL, NULL, 0);
+    tick(&s);
+    assert(s.phase == HANDSHAKE && !s.error && GetTickCount() - s.since < 15000);
     assert(leave(&s) == 0 && !s.installed && !s.pairwise_active && !s.group_mask);
     assert(removed_slots == (16u | 2u | 4u) && disassociations == 1);
     struct w2_command_msg cmd = {.command = CMD_LIST, .version = 1};
@@ -386,6 +565,7 @@ int main(void)
     assert(result.error == enum_error && strstr(result.text, "Cannot enumerate Wzc2kIo interfaces"));
     reconnect_test();
     scan_after_disconnect_test();
+    manual_timeout_test();
     puts("Service replay passed: CryptoAPI success/failure, WPA2 replies, key OIDs, group rekey and diagnostics.");
     return 0;
 }

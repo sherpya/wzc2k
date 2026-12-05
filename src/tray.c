@@ -22,6 +22,8 @@ struct task {
     struct w2_gui_request request;
     struct w2_adapter target;
     DWORD command, error;
+    USHORT revision;
+    volatile LONG finished;
     BOOL automatic;
     struct w2_reply reply;
 };
@@ -37,6 +39,7 @@ static struct w2_networks networks;
 static ULONG announced[W2_STATIONS];
 static DWORD service_error, scan_error;
 static BOOL received_scan;
+static USHORT displayed_revision;
 static UINT taskbar_restart;
 static LANGID preferred_language;
 static BOOL extended_icons;
@@ -140,10 +143,6 @@ static struct w2_status *current(void)
             return &adapters.stations[i];
     return NULL;
 }
-static BOOL saved_network(const struct w2_status *s, const struct w2_network *n)
-{
-    return s && s->saved && n && n->length == s->ssid_len && !memcmp(n->ssid, s->ssid, n->length);
-}
 static int strength(LONG dbm)
 {
     return dbm >= -55 ? 3 : dbm >= -67 ? 2 : dbm >= -80 ? 1 : 0;
@@ -228,6 +227,15 @@ static void tray_icon(BOOL balloon)
     }
 }
 static void update_status(void);
+static UINT password_hint(const struct w2_status *s)
+{
+    if (s->error == ERROR_LOGON_FAILURE)
+        return S_KEY_FAIL;
+    if (s->phase == IDLE && s->failed_phase == HANDSHAKE &&
+        (s->error == ERROR_TIMEOUT || s->error == ERROR_CONNECTION_ABORTED))
+        return S_AUTH_INCOMPLETE;
+    return 0;
+}
 static void controls(void)
 {
     if (IsWindowVisible(status_dialog))
@@ -238,10 +246,13 @@ static void controls(void)
     summary(s, text);
     SetDlgItemTextW(dialog, IDC_STATE, text);
     const WCHAR *hint = L"";
+    UINT key_hint = s ? password_hint(s) : 0;
     if (s && s->unsupported)
         hint = label(S_UNSUPPORTED);
-    else if (s && s->error == ERROR_LOGON_FAILURE)
-        hint = label(S_KEY_FAIL);
+    else if (key_hint)
+        hint = label(key_hint);
+    else if (s && s->phase == IDLE && s->failed_phase == JOIN && s->error == ERROR_TIMEOUT)
+        hint = label(S_JOIN_TIMEOUT);
     else if (s && s->profile_error) {
         swprintf(text, 320, L"%ls (%lu)", label(S_PROFILE_ERROR), s->profile_error);
         hint = text;
@@ -253,18 +264,15 @@ static void controls(void)
         hint = text;
         if (s && s->error && !scan_error && !service_error)
             swprintf(text, 320, L"%ls (%ls %lu)", label(phase_label(s->failed_phase)), label(S_ERROR), s->error);
-    } else if (s && !admin)
-        hint = label(S_ADMIN);
-    else if (s && pending_scan)
+    } else if (s && pending_scan)
         hint = label(S_SCANNING);
     else if (s && received_scan && !networks.count)
         hint = label(S_EMPTY);
     SetDlgItemTextW(dialog, IDC_HINT, hint);
-    EnableWindow(GetDlgItem(dialog, IDC_CONNECT),
-                 admin && s && !s->unsupported && n && n->length && n->security == W2_PERSONAL);
+    EnableWindow(GetDlgItem(dialog, IDC_CONNECT), s && !s->unsupported && n && n->length && n->security == W2_PERSONAL);
     EnableWindow(GetDlgItem(dialog, IDC_REFRESH), s && !pending_scan);
     EnableWindow(GetDlgItem(dialog, IDC_STATUS), s != NULL);
-    EnableWindow(GetDlgItem(dialog, IDC_DISCONNECT), admin && s && s->phase != IDLE);
+    EnableWindow(GetDlgItem(dialog, IDC_DISCONNECT), s && s->phase != IDLE);
 }
 static void clear_scan(void)
 {
@@ -277,11 +285,14 @@ static void clear_scan(void)
 static DWORD WINAPI transact(void *arg)
 {
     struct task *t = arg;
-    t->error = w2_exchange(&t->request, sizeof(t->request), &t->reply);
+    struct w2_gui_request request = t->request;
+    SecureZeroMemory(t->request.message.password, sizeof(t->request.message.password));
+    t->request.message.password_len = 0;
+    t->error = w2_exchange(&request, sizeof(request), &t->reply);
     if (!t->error)
         t->error = t->reply.error;
-    if (!PostMessageW(host, WM_RESULT, 0, (LPARAM)t))
-        free(t);
+    InterlockedExchange(&t->finished, TRUE);
+    PostMessageW(host, WM_RESULT, 0, 0);
     return 0;
 }
 static void start_task(struct task *t)
@@ -293,13 +304,14 @@ static void start_task(struct task *t)
         CloseHandle(thread);
     else {
         t->error = GetLastError();
-        PostMessageW(host, WM_RESULT, 0, (LPARAM)t);
+        InterlockedExchange(&t->finished, TRUE);
+        PostMessageW(host, WM_RESULT, 0, 0);
     }
 }
 static void discard(struct task *t)
 {
     if (t) {
-        SecureZeroMemory(&t->request, sizeof(t->request));
+        SecureZeroMemory(t, sizeof(*t));
         free(t);
     }
 }
@@ -317,6 +329,7 @@ static void submit(DWORD op, const struct w2_command_msg *payload, BOOL automati
     t->target = selected;
     t->automatic = automatic;
     if (op != CMD_SNAPSHOT) {
+        t->revision = current() ? current()->profile_revision : 0;
         t->request.binding = selected.id;
         wcscpy(t->request.message.guid, selected.guid);
     }
@@ -367,9 +380,10 @@ static void show_rows(struct w2_networks *rows)
                              (WCHAR *)label(n->security == W2_PERSONAL         ? S_PERSONAL
                                             : n->security == W2_OTHER_SECURITY ? S_PROTECTED
                                                                                : S_OPEN));
+        ListView_SetItemText(list, (int)i, 3, (WCHAR *)(n->saved ? label(S_YES) : L""));
         if (had && n->length == old.length && n->security == old.security && !memcmp(n->ssid, old.ssid, n->length))
             select = (int)i;
-        if (select < 0 && saved_network(current(), n))
+        if (select < 0 && n->saved)
             select = (int)i;
     }
     if (select < 0 && networks.count)
@@ -421,11 +435,49 @@ static void update_adapters(const struct w2_snapshot *snap)
         select_adapter(adapters.stations[pos].adapter);
     }
     struct w2_status *s = current();
+    if (s && received_scan && displayed_revision != s->profile_revision && !busy && IsWindowVisible(dialog))
+        submit(CMD_PROFILES, NULL, TRUE);
     if (s && !s->saved && !s->loading && !s->unsupported && !announced[s - adapters.stations] && s->phase == IDLE &&
         !pending_scan && !IsWindowVisible(dialog)) {
         announced[s - adapters.stations] = 1;
         submit(CMD_NETWORKS, NULL, TRUE);
     }
+}
+static void show_profiles(struct task *t);
+static INT_PTR CALLBACK key_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp);
+static void mark_saved(const BYTE *ssid, ULONG length, BOOL saved)
+{
+    for (ULONG i = 0; i < networks.count; ++i) {
+        struct w2_network *n = &networks.items[i];
+        if (n->security == W2_PERSONAL && n->length == length && !memcmp(n->ssid, ssid, length)) {
+            n->saved = saved;
+            ListView_SetItemText(list, (int)i, 3, (WCHAR *)(saved ? label(S_YES) : L""));
+        }
+    }
+}
+static INT_PTR CALLBACK show_key_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == WM_INITDIALOG) {
+        struct task *task = (void *)lp;
+        WCHAR key[65] = {0};
+        size_t n = 0;
+        while (n <= 63 && task->reply.text[n] && task->reply.text[n] != '\n')
+            ++n;
+        if (n <= 63)
+            MultiByteToWideChar(CP_ACP, 0, task->reply.text, n, key, ARRAYSIZE(key) - 1);
+        SetWindowTextW(wnd, label(S_KEY_TITLE));
+        SetDlgItemTextW(wnd, IDOK, label(S_CLOSE));
+        SetDlgItemTextW(wnd, IDC_KEY, key);
+        SecureZeroMemory(key, sizeof(key));
+        SecureZeroMemory(&task->reply, sizeof(task->reply));
+        return TRUE;
+    }
+    if (msg == WM_CLOSE || (msg == WM_COMMAND && (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL))) {
+        SetDlgItemTextW(wnd, IDC_KEY, L"");
+        EndDialog(wnd, IDOK);
+        return TRUE;
+    }
+    return FALSE;
 }
 static void complete(struct task *t)
 {
@@ -452,15 +504,34 @@ static void complete(struct task *t)
                     if (t->reply.networks.items[i].length > 32)
                         t->error = ERROR_INVALID_DATA;
             }
-            if (!t->error)
+            if (!t->error) {
                 show_rows(&t->reply.networks);
+                displayed_revision = t->revision;
+            }
         }
-        scan_error = t->error;
-        if (t->command != CMD_NETWORKS || t->error == ERROR_DEVICE_NOT_CONNECTED)
+        if (t->command == CMD_PROFILES && !t->error)
+            show_profiles(t);
+        if (t->command == CMD_SHOW_KEY && !t->error)
+            DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_SHOW_KEY), dialog, show_key_proc, (LPARAM)t);
+        struct w2_command_msg *m = &t->request.message;
+        if (t->command == CMD_FORGET && !t->error)
+            mark_saved(m->ssid, m->ssid_len, FALSE);
+        if (t->command == CMD_RESUME && t->error == ERROR_NOT_FOUND) {
+            /* The profile may have been removed by another local client since the scan. */
+            mark_saved(m->ssid, m->ssid_len, FALSE);
+            if (!busy && DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_KEY), dialog, key_proc, (LPARAM)m) == IDOK &&
+                same(&t->target, &selected))
+                submit(CMD_CONNECT, m, FALSE);
+            t->error = ERROR_SUCCESS;
+        }
+        if (!t->automatic || t->error)
+            scan_error = t->error;
+        if (!(t->automatic && t->command == CMD_PROFILES) &&
+            (t->command != CMD_NETWORKS || t->error == ERROR_DEVICE_NOT_CONNECTED))
             submit(CMD_SNAPSHOT, NULL, FALSE);
     }
-    BOOL notify =
-        t->automatic && !t->error && same(&selected, &t->target) && networks.count && !IsWindowVisible(dialog);
+    BOOL notify = t->command == CMD_NETWORKS && t->automatic && !t->error && same(&selected, &t->target) &&
+                  networks.count && !IsWindowVisible(dialog);
     controls();
     tray_icon(notify);
     discard(t);
@@ -482,6 +553,17 @@ static void show_networks(void)
     if (selected.id && !pending_scan)
         submit(CMD_NETWORKS, NULL, FALSE);
 }
+static void password_visibility(HWND wnd, BOOL visible)
+{
+    HWND edit = GetDlgItem(wnd, IDC_KEY), button = GetDlgItem(wnd, IDC_REVEAL_TYPED);
+    const WCHAR *caption = label(visible ? S_MASK_TYPED : S_REVEAL_TYPED);
+    SendMessageW(edit, EM_SETPASSWORDCHAR, visible ? 0 : L'*', 0);
+    InvalidateRect(edit, NULL, TRUE);
+    SendMessageW(button, BM_SETCHECK, visible ? BST_CHECKED : BST_UNCHECKED, 0);
+    HICON icon = LoadImageW(instance, MAKEINTRESOURCEW(visible ? IDI_EYE : IDI_EYE_OFF), IMAGE_ICON, 16, 16, LR_SHARED);
+    SendMessageW(button, BM_SETIMAGE, IMAGE_ICON, (LPARAM)icon);
+    SetWindowTextW(button, caption);
+}
 static INT_PTR CALLBACK key_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (msg == WM_INITDIALOG) {
@@ -496,8 +578,32 @@ static INT_PTR CALLBACK key_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         ssid_text(m->ssid, m->ssid_len, name);
         SetDlgItemTextW(wnd, IDC_SSID, name);
         SendDlgItemMessageW(wnd, IDC_KEY, EM_LIMITTEXT, 63, 0);
+        HWND tip =
+            CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, NULL, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+                            CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, wnd, NULL, instance, NULL);
+        if (tip) {
+            TOOLINFOW tool = {0};
+            tool.cbSize = TTTOOLINFOW_V1_SIZE;
+            tool.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+            tool.hwnd = wnd;
+            tool.uId = (UINT_PTR)GetDlgItem(wnd, IDC_REVEAL_TYPED);
+            tool.lpszText = LPSTR_TEXTCALLBACKW;
+            SendMessageW(tip, TTM_ADDTOOLW, 0, (LPARAM)&tool);
+        }
+        password_visibility(wnd, FALSE);
         SetFocus(GetDlgItem(wnd, IDC_KEY));
         return FALSE;
+    }
+    if (msg == WM_NOTIFY && ((NMHDR *)lp)->code == TTN_GETDISPINFOW) {
+        NMTTDISPINFOW *info = (void *)lp;
+        BOOL visible = !SendDlgItemMessageW(wnd, IDC_KEY, EM_GETPASSWORDCHAR, 0, 0);
+        info->lpszText = (WCHAR *)label(visible ? S_MASK_TYPED : S_REVEAL_TYPED);
+        return TRUE;
+    }
+    if (msg == WM_COMMAND && LOWORD(wp) == IDC_REVEAL_TYPED && HIWORD(wp) == BN_CLICKED) {
+        password_visibility(wnd, SendDlgItemMessageW(wnd, IDC_REVEAL_TYPED, BM_GETCHECK, 0, 0) == BST_CHECKED);
+        SetFocus(GetDlgItem(wnd, IDC_KEY));
+        return TRUE;
     }
     if (msg == WM_COMMAND && LOWORD(wp) == IDOK) {
         struct w2_command_msg *m = (void *)GetWindowLongPtrW(wnd, DWLP_USER);
@@ -524,26 +630,195 @@ static INT_PTR CALLBACK key_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         EndDialog(wnd, IDCANCEL);
         return TRUE;
     }
-    if (msg == WM_DESTROY)
+    if (msg == WM_DESTROY) {
         password_dialog = NULL;
+    }
     return FALSE;
+}
+static BOOL prepare_action(HWND owner, UINT action, BOOL saved, const struct w2_adapter *target,
+                           struct w2_command_msg *m)
+{
+    const struct w2_status *s = current();
+    if (action == IDC_CONNECT && saved && s && s->error && s->ssid_len == m->ssid_len &&
+        !memcmp(s->ssid, m->ssid, m->ssid_len) && (password_hint(s) || (s->phase == IDLE && !s->saved)))
+        action = IDC_CHANGE_KEY;
+    switch (action) {
+    case IDC_CONNECT:
+        if (saved) {
+            m->command = CMD_RESUME;
+            break;
+        }
+        /* fall through */
+    case IDC_CHANGE_KEY:
+        if (DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_KEY), owner, key_proc, (LPARAM)m) != IDOK)
+            return FALSE;
+        m->command = CMD_CONNECT;
+        break;
+    case IDC_FORGET: {
+        WCHAR name[129], question[320];
+        ssid_text(m->ssid, m->ssid_len, name);
+        swprintf(question, ARRAYSIZE(question), label(S_REMOVE), name);
+        if (!saved || MessageBoxW(owner, question, label(S_TITLE), MB_YESNO | MB_DEFBUTTON2) != IDYES)
+            return FALSE;
+        m->command = CMD_FORGET;
+        break;
+    }
+    case IDC_DISCONNECT:
+        m->command = CMD_DISCONNECT;
+        break;
+    case IDC_SHOW_KEY:
+        if (!saved || !admin)
+            return FALSE;
+        m->command = CMD_SHOW_KEY;
+        break;
+    case IDC_PREFER:
+        if (!saved)
+            return FALSE;
+        m->command = CMD_PREFER;
+        break;
+    default:
+        return FALSE;
+    }
+    return same(target, &selected);
+}
+static INT_PTR CALLBACK profiles_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    struct task *t = (void *)GetWindowLongPtrW(wnd, DWLP_USER);
+    if (msg == WM_INITDIALOG) {
+        t = (void *)lp;
+        SetWindowLongPtrW(wnd, DWLP_USER, lp);
+        SetWindowTextW(wnd, label(S_PROFILES_TITLE));
+        const int controls[] = {IDC_PREFER, IDC_CONNECT, IDC_CHANGE_KEY, IDC_SHOW_KEY, IDC_FORGET, IDCANCEL};
+        const int labels[] = {S_PREFER, S_CONNECT, S_CHANGE_KEY, S_SHOW_KEY, S_FORGET, S_CLOSE};
+        for (size_t i = 0; i < ARRAYSIZE(controls); ++i) {
+            SetDlgItemTextW(wnd, controls[i], label(labels[i]));
+            EnableWindow(GetDlgItem(wnd, controls[i]),
+                         controls[i] == IDCANCEL ||
+                             (t->reply.networks.count && (controls[i] != IDC_SHOW_KEY || admin)));
+        }
+        for (ULONG i = 0; i < t->reply.networks.count; ++i) {
+            const struct w2_network *item = &t->reply.networks.items[i];
+            WCHAR text[129];
+            ssid_text(item->ssid, item->length, text);
+            SendDlgItemMessageW(wnd, IDC_PROFILE_LIST, LB_ADDSTRING, 0, (LPARAM)text);
+        }
+        SendDlgItemMessageW(wnd, IDC_PROFILE_LIST, LB_SETCURSEL, 0, 0);
+        return TRUE;
+    }
+    if (msg == WM_CLOSE || (msg == WM_COMMAND && LOWORD(wp) == IDCANCEL)) {
+        EndDialog(wnd, IDCANCEL);
+        return TRUE;
+    }
+    if (msg != WM_COMMAND)
+        return FALSE;
+    UINT action = LOWORD(wp);
+    if (action != IDC_PREFER && action != IDC_CONNECT && action != IDC_CHANGE_KEY && action != IDC_SHOW_KEY &&
+        action != IDC_FORGET)
+        return FALSE;
+    ULONG index = SendDlgItemMessageW(wnd, IDC_PROFILE_LIST, LB_GETCURSEL, 0, 0);
+    if (index >= t->reply.networks.count || !same(&selected, &t->target)) {
+        EndDialog(wnd, IDCANCEL);
+        return TRUE;
+    }
+    const struct w2_network *item = &t->reply.networks.items[index];
+    struct w2_command_msg m = {.ssid_len = item->length};
+    memcpy(m.ssid, item->ssid, m.ssid_len);
+    if (prepare_action(wnd, action, TRUE, &t->target, &m)) {
+        t->request.message = m;
+        EndDialog(wnd, IDOK);
+    }
+    SecureZeroMemory(&m, sizeof(m));
+    return TRUE;
+}
+static void show_profiles(struct task *t)
+{
+    if (t->reply.networks.count > W2_PROFILES) {
+        t->error = ERROR_INVALID_DATA;
+        return;
+    }
+    for (ULONG i = 0; i < t->reply.networks.count; ++i) {
+        if (!t->reply.networks.items[i].length || t->reply.networks.items[i].length > 32) {
+            t->error = ERROR_INVALID_DATA;
+            return;
+        }
+    }
+    if (t->automatic) {
+        for (ULONG i = 0; i < networks.count; ++i) {
+            struct w2_network *row = &networks.items[i];
+            BOOL saved = FALSE;
+            for (ULONG j = 0; row->security == W2_PERSONAL && j < t->reply.networks.count; ++j) {
+                const struct w2_network *profile = &t->reply.networks.items[j];
+                if (row->length == profile->length && !memcmp(row->ssid, profile->ssid, row->length)) {
+                    saved = TRUE;
+                    break;
+                }
+            }
+            row->saved = saved;
+            ListView_SetItemText(list, (int)i, 3, (WCHAR *)(saved ? label(S_YES) : L""));
+        }
+        displayed_revision = t->revision;
+        return;
+    }
+    if (DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_PROFILES), dialog, profiles_proc, (LPARAM)t) == IDOK &&
+        same(&t->target, &selected))
+        submit(t->request.message.command, &t->request.message, FALSE);
+    SecureZeroMemory(&t->request, sizeof(t->request));
+}
+static void network_action(const struct w2_network *row, const struct w2_adapter *target, UINT action)
+{
+    const struct w2_status *s = current();
+    if (!same(target, &selected) || !s || s->unsupported || !row || !row->length || row->security != W2_PERSONAL)
+        return;
+    struct w2_command_msg m = {.ssid_len = row->length};
+    memcpy(m.ssid, row->ssid, row->length);
+    if (prepare_action(dialog, action, row->saved, target, &m))
+        submit(m.command, &m, FALSE);
+    SecureZeroMemory(&m, sizeof(m));
 }
 static void connect_selected(void)
 {
-    const struct w2_status *s = current();
-    const struct w2_network *n = choice();
-    if (!admin || !s || s->unsupported || !n || !n->length || n->security != W2_PERSONAL)
+    struct w2_adapter target = selected;
+    network_action(choice(), &target, IDC_CONNECT);
+}
+static void network_menu(POINT at)
+{
+    int index;
+    if (at.x == -1 && at.y == -1) {
+        RECT bounds;
+        index = ListView_GetNextItem(list, -1, LVNI_SELECTED);
+        if (index < 0 || !ListView_GetItemRect(list, index, &bounds, LVIR_LABEL))
+            return;
+        at = (POINT){bounds.left, bounds.bottom};
+        MapWindowPoints(list, NULL, &at, 1);
+    } else {
+        LVHITTESTINFO hit = {.pt = at};
+        MapWindowPoints(NULL, list, &hit.pt, 1);
+        index = ListView_SubItemHitTest(list, &hit);
+    }
+    if (index < 0 || (ULONG)index >= networks.count)
         return;
-    struct w2_command_msg m = {0};
-    struct w2_adapter original = selected;
-    m.ssid_len = n->length;
-    memcpy(m.ssid, n->ssid, n->length);
-    if (saved_network(s, n) && !s->error)
-        submit(CMD_RESUME, &m, FALSE);
-    else if (DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_KEY), dialog, key_proc, (LPARAM)&m) == IDOK &&
-             same(&original, &selected))
-        submit(CMD_CONNECT, &m, FALSE);
-    SecureZeroMemory(&m, sizeof(m));
+    struct w2_adapter target = selected;
+    struct w2_network row = networks.items[index];
+    ListView_SetItemState(list, index, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+    HMENU menu = CreatePopupMenu();
+    if (!menu)
+        return;
+    const struct w2_status *s = current();
+    BOOL usable = s && !s->unsupported && row.length && row.security == W2_PERSONAL;
+    AppendMenuW(menu, MF_STRING | (usable ? 0 : MF_GRAYED), IDC_CONNECT, label(S_CONNECT));
+    if (usable && s->phase != IDLE && s->ssid_len == row.length && !memcmp(s->ssid, row.ssid, row.length))
+        AppendMenuW(menu, MF_STRING, IDC_DISCONNECT, label(S_DISCONNECT));
+    if (row.saved && usable) {
+        AppendMenuW(menu, MF_STRING, IDC_PREFER, label(S_PREFER));
+        AppendMenuW(menu, MF_STRING, IDC_CHANGE_KEY, label(S_CHANGE_KEY));
+        AppendMenuW(menu, MF_STRING | (admin ? 0 : MF_GRAYED), IDC_SHOW_KEY, label(S_SHOW_KEY));
+        AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+        AppendMenuW(menu, MF_STRING, IDC_FORGET, label(S_FORGET));
+    }
+    UINT action = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.x, at.y, 0, dialog, NULL);
+    DestroyMenu(menu);
+    if (action)
+        network_action(&row, &target, action);
 }
 static void update_status(void)
 {
@@ -615,9 +890,8 @@ static void context_menu(void)
         return;
     AppendMenuW(menu, MF_STRING, IDD_NETWORKS, label(S_TITLE));
     AppendMenuW(menu, MF_STRING, IDC_STATUS, label(S_STATUS));
-    AppendMenuW(menu, MF_STRING | (!s || !admin || s->phase == IDLE ? MF_GRAYED : 0), IDC_DISCONNECT,
-                label(S_DISCONNECT));
-    AppendMenuW(menu, MF_STRING | (!s || !admin || !s->saved ? MF_GRAYED : 0), IDC_FORGET, label(S_FORGET));
+    AppendMenuW(menu, MF_STRING | (!s || s->phase == IDLE ? MF_GRAYED : 0), IDC_DISCONNECT, label(S_DISCONNECT));
+    AppendMenuW(menu, MF_STRING | (!s || !s->saved ? MF_GRAYED : 0), IDC_FORGET, label(S_FORGET));
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING, IDC_EXIT, label(S_EXIT));
     POINT pt;
@@ -674,6 +948,7 @@ static void translate(HWND wnd)
                            : preferred_language == LANG_ENGLISH ? ID_LANG_ENGLISH
                                                                 : ID_LANG_DEFAULT,
                            MF_BYCOMMAND);
+        AppendMenuW(bar, MF_STRING, IDD_PROFILES, label(S_PROFILES));
         AppendMenuW(bar, MF_POPUP, (UINT_PTR)language, label(S_LANGUAGE));
         AppendMenuW(palette, MF_STRING, ID_COLOR16, label(S_CLASSIC));
         AppendMenuW(palette, MF_STRING, ID_COLOR256, label(S_EXTENDED));
@@ -684,8 +959,8 @@ static void translate(HWND wnd)
         if (old)
             DestroyMenu(old);
     }
-    const UINT names[] = {S_NAME, S_STRENGTH, S_SECURITY};
-    for (int i = 0; i < 3; ++i) {
+    const UINT names[] = {S_NAME, S_STRENGTH, S_SECURITY, S_SAVED_COLUMN};
+    for (int i = 0; i < (int)ARRAYSIZE(names); ++i) {
         LVCOLUMNW col = {0};
         col.mask = LVCF_TEXT;
         col.pszText = (WCHAR *)label(names[i]);
@@ -722,9 +997,9 @@ static INT_PTR CALLBACK dialog_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         RECT rect;
         GetClientRect(list, &rect);
         int width = rect.right - GetSystemMetrics(SM_CXVSCROLL) - 4;
-        const UINT names[] = {S_NAME, S_STRENGTH, S_SECURITY};
-        const int widths[] = {45, 23, 32};
-        for (int i = 0; i < 3; ++i) {
+        const UINT names[] = {S_NAME, S_STRENGTH, S_SECURITY, S_SAVED_COLUMN};
+        const int widths[] = {37, 19, 30, 14};
+        for (int i = 0; i < (int)ARRAYSIZE(names); ++i) {
             LVCOLUMNW col = {0};
             col.mask = LVCF_TEXT | LVCF_WIDTH;
             col.cx = width * widths[i] / 100;
@@ -742,6 +1017,10 @@ static INT_PTR CALLBACK dialog_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
     }
     if (msg == WM_CLOSE) {
         ShowWindow(wnd, SW_HIDE);
+        return TRUE;
+    }
+    if (msg == WM_CONTEXTMENU && (HWND)wp == list) {
+        network_menu((POINT){(short)LOWORD(lp), (short)HIWORD(lp)});
         return TRUE;
     }
     if (msg == WM_NOTIFY && ((NMHDR *)lp)->idFrom == IDC_NETWORKS) {
@@ -781,6 +1060,10 @@ static INT_PTR CALLBACK dialog_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
             }
         }
         break;
+    case IDD_PROFILES:
+        if (current())
+            submit(CMD_PROFILES, NULL, FALSE);
+        break;
     case IDC_REFRESH:
         if (selected.id && !pending_scan)
             submit(CMD_NETWORKS, NULL, FALSE);
@@ -789,15 +1072,18 @@ static INT_PTR CALLBACK dialog_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         connect_selected();
         break;
     case IDC_DISCONNECT:
-        if (admin && current())
+        if (current())
             submit(CMD_DISCONNECT, NULL, FALSE);
         break;
     case IDC_FORGET: {
         struct w2_adapter original = selected;
-        if (admin && current() &&
-            MessageBoxW(wnd, label(S_REMOVE), label(S_TITLE), MB_YESNO | MB_DEFBUTTON2) == IDYES &&
-            same(&original, &selected))
-            submit(CMD_FORGET, NULL, FALSE);
+        const struct w2_status *s = current();
+        if (s && s->saved && s->ssid_len && s->ssid_len <= sizeof(s->ssid)) {
+            struct w2_command_msg m = {.ssid_len = s->ssid_len};
+            memcpy(m.ssid, s->ssid, m.ssid_len);
+            if (prepare_action(wnd, IDC_FORGET, TRUE, &original, &m))
+                submit(m.command, &m, FALSE);
+        }
         break;
     }
     case IDC_STATUS:
@@ -817,11 +1103,13 @@ static LRESULT CALLBACK host_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
     }
     switch (msg) {
     case WM_TIMER:
-        submit(CMD_SNAPSHOT, NULL, FALSE);
-        return 0;
     case WM_RESULT:
-        if (active && active == (struct task *)lp)
+        /* A modal dialog can close while a worker posts its notification.
+         * The completed reply remains available to the next poll. */
+        if (active && InterlockedCompareExchange(&active->finished, FALSE, FALSE))
             complete(active);
+        else if (msg == WM_TIMER)
+            submit(CMD_SNAPSHOT, NULL, FALSE);
         return 0;
     case WM_SHOW_NETWORKS:
         if (wp == LANG_ENGLISH || wp == LANG_ITALIAN)
@@ -900,6 +1188,8 @@ static int run_tray(HINSTANCE inst, LANGID lang, BOOL background)
     nid.uID = 1;
     Shell_NotifyIconW(NIM_DELETE, &nid);
     discard(pending);
+    if (active && InterlockedCompareExchange(&active->finished, FALSE, FALSE))
+        discard(active);
     if (status_dialog)
         DestroyWindow(status_dialog);
     DestroyWindow(dialog);

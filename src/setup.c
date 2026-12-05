@@ -4,6 +4,7 @@
 #define COBJMACROS
 #include <windows.h>
 #include <stdio.h>
+#include <sddl.h>
 #include <initguid.h>
 #include <netcfgx.h>
 #include <devguid.h>
@@ -252,6 +253,34 @@ static DWORD close_tray(void)
     CloseHandle(process);
     return wait == WAIT_OBJECT_0 ? ERROR_SUCCESS : ERROR_BUSY;
 }
+static BOOL logon_id(HANDLE process, LUID *id)
+{
+    HANDLE token;
+    if (!OpenProcessToken(process, TOKEN_QUERY, &token))
+        return FALSE;
+    TOKEN_STATISTICS info;
+    DWORD size;
+    BOOL ok = GetTokenInformation(token, TokenStatistics, &info, sizeof(info), &size);
+    CloseHandle(token);
+    if (ok)
+        *id = info.AuthenticationId;
+    return ok;
+}
+static BOOL same_shell_logon(void)
+{
+    DWORD pid = 0;
+    HWND shell = GetShellWindow();
+    if (!shell || !GetWindowThreadProcessId(shell, &pid))
+        return FALSE;
+    HANDLE process = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, pid);
+    if (!process)
+        return FALSE;
+    LUID desktop, installer;
+    BOOL ok = logon_id(process, &desktop) && logon_id(GetCurrentProcess(), &installer) &&
+              desktop.HighPart == installer.HighPart && desktop.LowPart == installer.LowPart;
+    CloseHandle(process);
+    return ok;
+}
 static void launch_tray(const WCHAR *tray)
 {
     USEROBJECTFLAGS flags;
@@ -259,6 +288,10 @@ static void launch_tray(const WCHAR *tray)
     if (!GetUserObjectInformationW(GetProcessWindowStation(), UOI_FLAGS, &flags, sizeof(flags), &used) ||
         !(flags.dwFlags & WSF_VISIBLE))
         return;
+    if (!same_shell_logon()) {
+        puts("Start wzc2ktray.exe from the interactive account, or sign in again.");
+        return;
+    }
     STARTUPINFOW si = {.cb = sizeof(si)};
     PROCESS_INFORMATION pi;
     WCHAR command[MAX_PATH + 20];
@@ -269,6 +302,40 @@ static void launch_tray(const WCHAR *tray)
     } else {
         fprintf(stderr, "Tray startup failed (error %lu). Run wzc2ktray.exe or sign in again.\n", GetLastError());
     }
+}
+/* Apply the same protected ACL to upgraded keys and to new installations.
+ * Profiles and the setup journal store values directly in these keys. */
+static DWORD protect_store(void)
+{
+    static const WCHAR *const paths[] = {L"SOFTWARE\\wzc2k", L"SOFTWARE\\wzc2k\\Profiles", JOURNAL};
+    PSECURITY_DESCRIPTOR sd = NULL;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"O:BAD:P(A;CI;KA;;;SY)(A;CI;KA;;;BA)", SDDL_REVISION_1,
+                                                              &sd, NULL))
+        return GetLastError();
+    SECURITY_ATTRIBUTES sa = {sizeof(sa), sd, FALSE};
+    DWORD err = ERROR_SUCCESS;
+    for (size_t i = 0; i < ARRAYSIZE(paths); ++i) {
+        HKEY key;
+        if (i == ARRAYSIZE(paths) - 1) {
+            /* The installer's existing journal determines whether this is an upgrade. */
+            err = RegOpenKeyExW(HKEY_LOCAL_MACHINE, paths[i], 0, WRITE_OWNER | WRITE_DAC, &key);
+            if (err == ERROR_FILE_NOT_FOUND) {
+                err = ERROR_SUCCESS;
+                break;
+            }
+        } else {
+            err = RegCreateKeyExW(HKEY_LOCAL_MACHINE, paths[i], 0, NULL, 0, WRITE_OWNER | WRITE_DAC, &sa, &key, NULL);
+        }
+        if (err)
+            break;
+        err = RegSetKeySecurity(
+            key, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, sd);
+        RegCloseKey(key);
+        if (err)
+            break;
+    }
+    LocalFree(sd);
+    return err;
 }
 static DWORD remove_install(SC_HANDLE scm, const struct original *o, const WCHAR *service, const WCHAR *cli,
                             const WCHAR *tray, const WCHAR *inf)
@@ -312,7 +379,10 @@ static DWORD setup(BOOL install)
         return GetLastError();
     struct original o = {0};
     HKEY key = NULL;
-    DWORD e = RegOpenKeyExW(HKEY_LOCAL_MACHINE, JOURNAL, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &key);
+    DWORD e = install ? protect_store() : ERROR_SUCCESS;
+    if (e)
+        goto done;
+    e = RegOpenKeyExW(HKEY_LOCAL_MACHINE, JOURNAL, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &key);
     BOOL fresh = e == ERROR_FILE_NOT_FOUND;
     if (e && !fresh)
         goto done;

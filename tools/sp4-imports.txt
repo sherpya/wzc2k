@@ -12,6 +12,8 @@ advapi32.dll DeleteService
 advapi32.dll EqualSid
 advapi32.dll FreeSid
 advapi32.dll GetSecurityInfo
+advapi32.dll GetTokenInformation
+advapi32.dll OpenProcessToken
 advapi32.dll OpenSCManagerW
 advapi32.dll OpenServiceW
 advapi32.dll QueryServiceConfigW
@@ -20,9 +22,11 @@ advapi32.dll RegCloseKey
 advapi32.dll RegCreateKeyExW
 advapi32.dll RegDeleteKeyW
 advapi32.dll RegDeleteValueW
+advapi32.dll RegEnumValueW
 advapi32.dll RegFlushKey
 advapi32.dll RegOpenKeyExW
 advapi32.dll RegQueryValueExW
+advapi32.dll RegSetKeySecurity
 advapi32.dll RegSetValueExW
 advapi32.dll RegisterServiceCtrlHandlerW
 advapi32.dll SetServiceStatus
@@ -57,6 +61,7 @@ kernel32.dll FindResourceExW
 kernel32.dll FreeLibrary
 kernel32.dll GetConsoleMode
 kernel32.dll GetConsoleWindow
+kernel32.dll GetCurrentProcess
 kernel32.dll GetFileAttributesW
 kernel32.dll GetLastError
 kernel32.dll GetModuleFileNameW
@@ -225,14 +230,17 @@ user32.dll GetDlgItemTextW
 user32.dll GetMenu
 user32.dll GetMessageW
 user32.dll GetProcessWindowStation
+user32.dll GetShellWindow
 user32.dll GetSystemMetrics
 user32.dll GetUserObjectInformationW
 user32.dll GetWindowLongW
 user32.dll GetWindowRect
 user32.dll GetWindowThreadProcessId
+user32.dll InvalidateRect
 user32.dll IsDialogMessageW
 user32.dll IsWindowVisible
 user32.dll LoadImageW
+user32.dll MapWindowPoints
 user32.dll MessageBoxW
 user32.dll PostMessageW
 user32.dll PostQuitMessage

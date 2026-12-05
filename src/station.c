@@ -20,10 +20,18 @@ struct profile {
     ULONG version;
     NDIS_802_11_SSID ssid;
     BYTE pmk[32];
+    BYTE password_len, password[63];
+};
+struct profile_list {
+    ULONG version, count;
+    struct profile items[W2_PROFILES];
 };
 struct station {
     struct w2_adapter adapter;
     struct profile profile;
+    struct profile_list known;
+    BOOL automatic;
+    ULONG skip;
     WCHAR profile_id[17];
     RSNA_CTX rsna;
     enum phase phase, failed_phase;
@@ -33,6 +41,7 @@ struct station {
     const char *rejected_message;
     BOOL seen, want, saved, radio, installed, pairwise_active, load_pending;
     DWORD profile_attempt;
+    USHORT profile_revision;
     BOOL unsupported, scan_requested;
     enum { SCAN_UNCHECKED, SCAN_READY, SCAN_NEEDS_SSID } scan_radio;
     DWORD gui_scan;
@@ -88,7 +97,7 @@ static DWORD number(struct station *s, ULONG oid, ULONG n)
 {
     return set(s, oid, &n, sizeof(n));
 }
-enum profile_action { PROFILE_LOAD, PROFILE_SAVE, PROFILE_FORGET };
+enum profile_action { PROFILE_LOAD, PROFILE_SAVE, PROFILE_FORGET, PROFILE_PREFER };
 
 static DWORD identify_profile(struct station *s)
 {
@@ -108,51 +117,99 @@ static DWORD identify_profile(struct station *s)
     return ERROR_SUCCESS;
 }
 
-static DWORD delete_legacy_profile(HKEY key, const WCHAR *guid)
+static BOOL same_ssid(const NDIS_802_11_SSID *ssid, const BYTE *name, ULONG length)
 {
-    DWORD err = RegDeleteValueW(key, guid);
-    return err == ERROR_FILE_NOT_FOUND ? ERROR_SUCCESS : err;
+    return ssid->SsidLength == length && !memcmp(ssid->Ssid, name, length);
 }
-
-static DWORD load_profile(HKEY key, const WCHAR *name, struct station *s)
+static int profile_index(const struct profile_list *list, const BYTE *name, ULONG length)
 {
-    BYTE cipher[2048];
-    DWORD n = sizeof(cipher), type;
-    DWORD err = RegQueryValueExW(key, name, NULL, &type, cipher, &n);
-    BOOL legacy = err == ERROR_FILE_NOT_FOUND;
-    if (legacy) {
-        n = sizeof(cipher);
-        err = RegQueryValueExW(key, s->adapter.guid, NULL, &type, cipher, &n);
+    for (ULONG i = 0; i < list->count; ++i)
+        if (same_ssid(&list->items[i].ssid, name, length))
+            return (int)i;
+    return -1;
+}
+static BOOL valid_password(const BYTE *password, ULONG length)
+{
+    if (length < 8 || length > 63)
+        return FALSE;
+    for (ULONG i = 0; i < length; ++i)
+        if (password[i] < 32 || password[i] > 126)
+            return FALSE;
+    return TRUE;
+}
+static DWORD write_profiles(HKEY key, struct station *s, struct profile_list *list)
+{
+    list->version = 2;
+    DWORD err;
+    if (list->count) {
+        DATA_BLOB plain = {offsetof(struct profile_list, items) + list->count * sizeof(struct profile), (BYTE *)list};
+        DATA_BLOB cipher = {0};
+        if (!CryptProtectData(&plain, L"wzc2k", NULL, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &cipher))
+            return GetLastError();
+        err = RegSetValueExW(key, s->profile_id, 0, REG_BINARY, cipher.pbData, cipher.cbData);
+        LocalFree(cipher.pbData);
+    } else {
+        err = RegDeleteValueW(key, s->profile_id);
+        if (err == ERROR_FILE_NOT_FOUND)
+            err = ERROR_SUCCESS;
     }
-    if (err)
-        return err;
-    if (!legacy && type == REG_NONE && !n)
-        return ERROR_FILE_NOT_FOUND;
-    if (type != REG_BINARY || !n)
-        return ERROR_INVALID_DATA;
-
-    DATA_BLOB input = {n, cipher}, plain = {0};
-    if (!CryptUnprotectData(&input, NULL, NULL, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &plain))
-        return GetLastError();
-    const struct profile *decoded = (const void *)plain.pbData;
-    if (plain.cbData != sizeof(*decoded) || decoded->version != 1 || !decoded->ssid.SsidLength ||
-        decoded->ssid.SsidLength > sizeof(decoded->ssid.Ssid))
-        err = ERROR_INVALID_DATA;
-    else {
-        if (legacy)
-            err = RegSetValueExW(key, name, 0, REG_BINARY, cipher, n);
-        if (!err) {
-            s->profile = *decoded;
-            if (legacy)
-                err = delete_legacy_profile(key, s->adapter.guid);
-        }
+    if (!err) {
+        s->known = *list;
+        s->skip = 0;
+        ++s->profile_revision;
     }
-    SecureZeroMemory(plain.pbData, plain.cbData);
-    LocalFree(plain.pbData);
     return err;
 }
+static DWORD load_profiles(HKEY key, struct station *s)
+{
+    BYTE cipher[sizeof(struct profile_list) + 2048];
+    DWORD size = sizeof(cipher), type;
+    DWORD err = RegQueryValueExW(key, s->profile_id, NULL, &type, cipher, &size);
+    if (err && err != ERROR_MORE_DATA)
+        return err;
 
-static DWORD profiles(struct station *s, enum profile_action action)
+    struct profile_list valid = {0};
+    DATA_BLOB input = {size, cipher}, plain = {0};
+    if (!err && type == REG_BINARY && size &&
+        !CryptUnprotectData(&input, NULL, NULL, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &plain)) {
+        err = GetLastError();
+        if (err != ERROR_INVALID_DATA && err != ERROR_INVALID_PARAMETER && err != (DWORD)NTE_BAD_DATA)
+            return err;
+    }
+    const size_t header = offsetof(struct profile_list, items);
+    const struct profile_list *stored = (const void *)plain.pbData;
+    ULONG stored_count = 0;
+    if (plain.cbData >= header && stored->version == 2 && stored->count <= W2_PROFILES &&
+        plain.cbData == header + stored->count * sizeof(struct profile)) {
+        stored_count = stored->count;
+        for (ULONG i = 0; i < stored_count; ++i) {
+            const struct profile *p = &stored->items[i];
+            if (p->version == 1 && p->ssid.SsidLength && p->ssid.SsidLength <= sizeof(p->ssid.Ssid) &&
+                valid_password(p->password, p->password_len) &&
+                profile_index(&valid, p->ssid.Ssid, p->ssid.SsidLength) < 0)
+                valid.items[valid.count++] = *p;
+        }
+    }
+    if (!valid.count || valid.count != stored_count)
+        err = write_profiles(key, s, &valid);
+    else {
+        s->known = valid;
+        err = ERROR_SUCCESS;
+    }
+    if (!err) {
+        if (valid.count)
+            s->profile = valid.items[0];
+        else
+            err = ERROR_FILE_NOT_FOUND;
+    }
+    if (plain.pbData) {
+        SecureZeroMemory(plain.pbData, plain.cbData);
+        LocalFree(plain.pbData);
+    }
+    SecureZeroMemory(&valid, sizeof(valid));
+    return err;
+}
+static DWORD profiles(struct station *s, enum profile_action action, const NDIS_802_11_SSID *ssid)
 {
     DWORD err = identify_profile(s);
     if (err)
@@ -166,23 +223,30 @@ static DWORD profiles(struct station *s, enum profile_action action)
     if (err)
         return err;
     if (action == PROFILE_LOAD) {
-        err = load_profile(key, s->profile_id, s);
-    } else if (action == PROFILE_SAVE) {
-        DATA_BLOB plain = {sizeof(s->profile), (BYTE *)&s->profile}, cipher = {0};
-        if (!CryptProtectData(&plain, L"wzc2k", NULL, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &cipher))
-            err = GetLastError();
-        else {
-            err = RegSetValueExW(key, s->profile_id, 0, REG_BINARY, cipher.pbData, cipher.cbData);
-            LocalFree(cipher.pbData);
-            if (!err)
-                err = delete_legacy_profile(key, s->adapter.guid);
-        }
+        err = load_profiles(key, s);
     } else {
-        /* A marker with no credential also prevents a previously absent GUID
-         * from restoring an older profile when this adapter reappears. */
-        err = RegSetValueExW(key, s->profile_id, 0, REG_NONE, NULL, 0);
-        if (!err)
-            err = delete_legacy_profile(key, s->adapter.guid);
+        struct profile_list next = s->known;
+        int pos = profile_index(&next, ssid->Ssid, ssid->SsidLength);
+        if (pos < 0 && action != PROFILE_SAVE)
+            err = ERROR_NOT_FOUND;
+        else if (pos < 0 && next.count == W2_PROFILES)
+            err = ERROR_TOO_MANY_NAMES;
+        else {
+            if (action == PROFILE_FORGET) {
+                --next.count;
+                memmove(&next.items[pos], &next.items[pos + 1], (next.count - pos) * sizeof(struct profile));
+                SecureZeroMemory(&next.items[next.count], sizeof(struct profile));
+            } else {
+                if (pos < 0)
+                    pos = next.count++;
+                struct profile first = action == PROFILE_SAVE ? s->profile : next.items[pos];
+                memmove(next.items + 1, next.items, pos * sizeof(first));
+                next.items[0] = first;
+                SecureZeroMemory(&first, sizeof(first));
+            }
+            err = write_profiles(key, s, &next);
+        }
+        SecureZeroMemory(&next, sizeof(next));
     }
     RegCloseKey(key);
     return err;
@@ -300,7 +364,7 @@ static DWORD networks(struct station *s, struct w2_reply *r, struct w2_networks 
     if (entries)
         s->scan_radio = SCAN_READY;
     LONG strongest = LONG_MIN;
-    BOOL found = FALSE;
+    int best = -1;
     ULONG matches = 0;
     for (ULONG i = 0; i < entries; ++i) {
         ULONG header = offsetof(NDIS_WLAN_BSSID_EX, IEs);
@@ -324,24 +388,39 @@ static DWORD networks(struct station *s, struct w2_reply *r, struct w2_networks 
                    : e->Privacy ? "protected"
                                 : "open",
                    name);
-        } else if (e->Ssid.SsidLength == s->profile.ssid.SsidLength &&
-                   !memcmp(e->Ssid.Ssid, s->profile.ssid.Ssid, e->Ssid.SsidLength)) {
-            ++matches;
-            if (rsn && (!found || e->Rssi > strongest)) {
+        } else {
+            int rank = s->automatic ? profile_index(&s->known, e->Ssid.Ssid, e->Ssid.SsidLength)
+                       : same_ssid(&s->profile.ssid, e->Ssid.Ssid, e->Ssid.SsidLength) ? 0
+                                                                                       : -1;
+            if (rank >= 0)
+                ++matches;
+            if (rsn && rank >= 0 && (!s->automatic || (ULONG)rank >= s->skip) &&
+                (best < 0 || rank < best || (rank == best && e->Rssi > strongest))) {
                 memcpy(s->ap, e->MacAddress, 6);
                 s->rssi = strongest = e->Rssi;
-                found = TRUE;
+                best = rank;
             }
         }
         pos += e->Length;
     }
+    if (list)
+        for (ULONG i = 0; i < list->count; ++i) {
+            struct w2_network *item = &list->items[i];
+            item->saved = item->security == W2_PERSONAL && profile_index(&s->known, item->ssid, item->length) >= 0;
+        }
     if (r && !entries)
         append(r, "No networks found.\n");
     if (!r && !list) {
+        if (s->automatic && best >= 0) {
+            s->profile = s->known.items[best];
+            s->saved = TRUE;
+        } else if (s->automatic) {
+            s->skip = 0;
+        }
         s->search_entries = entries;
         s->search_matches = matches;
     }
-    return r || list || found ? 0 : ERROR_NOT_FOUND;
+    return r || list || best >= 0 ? 0 : ERROR_NOT_FOUND;
 }
 static void change(struct station *s, enum phase phase)
 {
@@ -394,17 +473,49 @@ static DWORD leave(struct station *s)
     s->group_mask = 0;
     reset_auth(s);
     s->scan_requested = FALSE;
+    struct w2_media media;
+    DWORD n;
+    BOOL pending_join = s->phase == JOIN || s->phase == HANDSHAKE;
+    if (!pending_join && !io(W2_MEDIA, s->adapter.id, 0, NULL, 0, &media, sizeof(media), &n) && n == sizeof(media) &&
+        !media.connected) {
+        s->radio = FALSE;
+        s->scan_radio = SCAN_UNCHECKED;
+        return ERROR_SUCCESS;
+    }
     DWORD err = number(s, OID_802_11_DISASSOCIATE, 0);
-    if (!err)
-        s->scan_radio = SCAN_NEEDS_SSID;
-    return err;
+    if (err) {
+        s->scan_radio = SCAN_UNCHECKED;
+        if (err != ERROR_GEN_FAILURE || pending_join ||
+            io(W2_MEDIA, s->adapter.id, 0, NULL, 0, &media, sizeof(media), &n) || n != sizeof(media) || media.connected)
+            return err;
+    }
+    s->radio = FALSE;
+    /* brcmfmac can wake on BSSID_LIST_SCAN. Try that before the fallback
+     * SSID, which starts a real association attempt on this miniport. */
+    s->scan_radio = SCAN_UNCHECKED;
+    return ERROR_SUCCESS;
+}
+static void discard_unsaved_key(struct station *s)
+{
+    if (!s->saved) {
+        SecureZeroMemory(s->profile.password, sizeof(s->profile.password));
+        s->profile.password_len = 0;
+        SecureZeroMemory(s->profile.pmk, sizeof(s->profile.pmk));
+    }
 }
 static void fail(struct station *s, DWORD err)
 {
     s->error = err;
     s->failed_phase = s->phase;
-    if (err == ERROR_LOGON_FAILURE && !s->saved)
-        s->want = FALSE;
+    if (err && (s->phase == JOIN || s->phase == HANDSHAKE)) {
+        if (s->automatic) {
+            int pos = profile_index(&s->known, s->profile.ssid.Ssid, s->profile.ssid.SsidLength);
+            s->skip = pos >= 0 && (ULONG)(pos + 1) < s->known.count ? (ULONG)(pos + 1) : 0;
+        } else {
+            s->want = FALSE;
+            discard_unsaved_key(s);
+        }
+    }
     if (s->radio || s->phase == JOIN || s->phase == HANDSHAKE || s->phase == ONLINE)
         leave(s);
     change(s, s->want ? RETRY : IDLE);
@@ -527,10 +638,13 @@ static DWORD frames(struct station *s)
                 s->installed = TRUE;
                 s->error = 0;
                 change(s, ONLINE);
-                if (!s->saved) {
-                    s->profile_error = profiles(s, PROFILE_SAVE);
+                if (!s->saved ||
+                    (!s->automatic && profile_index(&s->known, s->profile.ssid.Ssid, s->profile.ssid.SsidLength) > 0)) {
+                    s->profile_error = profiles(s, PROFILE_SAVE, &s->profile.ssid);
                     s->saved = !s->profile_error;
                 }
+                s->automatic = s->saved;
+                s->skip = 0;
             }
         } else if (s->installed && state == RSNA_STATE_PTK_NEGOTIATING) {
             /* A new pairwise exchange must install the new TK on completion. */
@@ -597,7 +711,7 @@ static void tick(struct station *s)
         err = frames(s);
         if (err)
             fail(s, err);
-        else if (s->phase == HANDSHAKE && elapsed > 15000)
+        else if (s->phase == HANDSHAKE && GetTickCount() - s->since > 15000)
             fail(s, ERROR_TIMEOUT);
         break;
     default:
@@ -663,11 +777,11 @@ static void discover(void)
         }
         if (s->load_pending && (!s->profile_error || GetTickCount() - s->profile_attempt >= 5000)) {
             s->profile_attempt = GetTickCount();
-            DWORD e = profiles(s, PROFILE_LOAD);
+            DWORD e = profiles(s, PROFILE_LOAD, NULL);
             s->load_pending = e && e != ERROR_FILE_NOT_FOUND;
             s->profile_error = s->load_pending ? e : ERROR_SUCCESS;
             if (!e) {
-                s->saved = s->want = TRUE;
+                s->automatic = s->saved = s->want = TRUE;
                 change(s, RETRY);
                 s->since -= 5000;
             }
@@ -679,8 +793,29 @@ static void discover(void)
             SecureZeroMemory(stations + i, sizeof(stations[i]));
     discovered = GetTickCount();
 }
+static void discard_guid_profiles(void)
+{
+    HKEY key;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, PROFILE_KEY, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &key))
+        return;
+    DWORD index = 0;
+    for (;;) {
+        WCHAR name[39];
+        DWORD length = ARRAYSIZE(name);
+        LONG err = RegEnumValueW(key, index, name, &length, NULL, NULL, NULL, NULL);
+        if (err != ERROR_SUCCESS && err != ERROR_MORE_DATA)
+            break;
+        if (!err && length == 38 && name[0] == L'{' && name[37] == L'}' && !RegDeleteValueW(key, name)) {
+            index = 0;
+            continue;
+        }
+        ++index;
+    }
+    RegCloseKey(key);
+}
 void stations_start(void)
 {
+    discard_guid_profiles();
     CryptAcquireContextW(&provider, NULL, NULL, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT);
     discover();
 }
@@ -770,6 +905,7 @@ static void snapshot(struct w2_snapshot *out)
         row->failed_phase = s->failed_phase;
         row->profile_error = s->profile_error;
         row->saved = s->saved;
+        row->profile_revision = s->profile_revision;
         row->loading = s->load_pending;
         row->unsupported = s->unsupported;
         row->ssid_len = s->profile.ssid.SsidLength;
@@ -789,8 +925,9 @@ static void snapshot(struct w2_snapshot *out)
 }
 void stations_command_bound(const struct w2_command_msg *c, ULONG binding, struct w2_reply *r)
 {
-    if (c->guid[38] || (c->version != 1 && c->version != 2) ||
-        c->command > (c->version == 1 ? CMD_FORGET : CMD_RESUME)) {
+    if (c->guid[38] || (c->version != 1 && c->version != 2) || c->command > CMD_SHOW_KEY ||
+        (c->version == 1 && (c->command == CMD_SNAPSHOT || c->command == CMD_NETWORKS)) ||
+        c->ssid_len > sizeof(c->ssid) || c->password_len > sizeof(c->password)) {
         r->error = ERROR_INVALID_PARAMETER;
         return;
     }
@@ -837,6 +974,14 @@ void stations_command_bound(const struct w2_command_msg *c, ULONG binding, struc
         r->error = ERROR_DEVICE_NOT_CONNECTED;
         return;
     }
+    NDIS_802_11_SSID target = {.SsidLength = c->ssid_len};
+    memcpy(target.Ssid, c->ssid, c->ssid_len);
+    int pos = profile_index(&s->known, c->ssid, c->ssid_len);
+    if (s->load_pending && (c->command == CMD_CONNECT || c->command == CMD_RESUME || c->command == CMD_FORGET ||
+                            c->command == CMD_PREFER || c->command == CMD_PROFILES || c->command == CMD_SHOW_KEY)) {
+        r->error = s->profile_error ? s->profile_error : ERROR_NOT_READY;
+        return;
+    }
     switch (c->command) {
     case CMD_STATUS:
         tick(s);
@@ -848,6 +993,11 @@ void stations_command_bound(const struct w2_command_msg *c, ULONG binding, struc
                                  : "no");
         if (s->error)
             append(r, "Last failure during: %s\n", phases[s->failed_phase]);
+        if (s->phase == IDLE && s->failed_phase == HANDSHAKE &&
+            (s->error == ERROR_TIMEOUT || s->error == ERROR_CONNECTION_ABORTED || s->error == ERROR_LOGON_FAILURE))
+            append(r, "WPA2 authentication did not complete. Check the passphrase and run connect again.\n");
+        if (s->phase == IDLE && s->failed_phase == JOIN && s->error == ERROR_TIMEOUT)
+            append(r, "Association timed out. Run connect to try again.\n");
         if (s->failed_phase == SEARCH && s->error == ERROR_NOT_FOUND)
             append(r, "BSSIDs in last connection scan: %lu\nBSSIDs matching requested SSID: %lu\n", s->search_entries,
                    s->search_matches);
@@ -890,29 +1040,66 @@ void stations_command_bound(const struct w2_command_msg *c, ULONG binding, struc
         }
         break;
     }
+    case CMD_PROFILES:
+        for (ULONG i = 0; i < s->known.count; ++i) {
+            const NDIS_802_11_SSID *name = &s->known.items[i].ssid;
+            if (c->version == 2) {
+                struct w2_network *item = &r->networks.items[r->networks.count++];
+                item->length = name->SsidLength;
+                memcpy(item->ssid, name->Ssid, item->length);
+            } else {
+                char text[129];
+                display_ssid(name->Ssid, name->SsidLength, text);
+                append(r, "%lu. %s\n", i + 1, text);
+            }
+        }
+        if (!s->known.count && c->version == 1)
+            append(r, "No saved networks.\n");
+        break;
+    case CMD_SHOW_KEY:
+        /* Only the dedicated administrator pipe dispatches this operation. */
+        if (pos < 0)
+            r->error = ERROR_NOT_FOUND;
+        else {
+            const struct profile *p = &s->known.items[pos];
+            append(r, "%.*s\n", (int)p->password_len, (const char *)p->password);
+        }
+        break;
+    case CMD_PREFER:
+        r->error = profiles(s, PROFILE_PREFER, &target);
+        break;
     case CMD_RESUME:
-        if (!s->saved || c->ssid_len != s->profile.ssid.SsidLength ||
-            memcmp(c->ssid, s->profile.ssid.Ssid, c->ssid_len)) {
+        if (pos < 0) {
             r->error = ERROR_NOT_FOUND;
             break;
         }
+        s->automatic = FALSE;
         s->want = TRUE;
         fail(s, 0);
+        s->profile = s->known.items[pos];
+        s->saved = TRUE;
         s->since -= 5000;
         tick(s);
         break;
     case CMD_CONNECT:
-        if (!provider || !c->ssid_len || c->ssid_len > 32 || c->password_len < 8 || c->password_len > 63) {
+        if (!provider || !c->ssid_len || !valid_password(c->password, c->password_len)) {
             r->error = ERROR_INVALID_PARAMETER;
             break;
         }
-        s->want = FALSE;
+        if (pos < 0 && s->known.count == W2_PROFILES) {
+            r->error = ERROR_TOO_MANY_NAMES;
+            break;
+        }
+        s->automatic = s->want = FALSE;
         fail(s, 0);
         if (RsnaInit(&s->rsna, c->ssid, c->ssid_len, (const char *)c->password, c->password_len) != RSNA_OK) {
             r->error = ERROR_INVALID_DATA;
             break;
         }
+        SecureZeroMemory(&s->profile, sizeof(s->profile));
         s->profile.version = 1;
+        s->profile.password_len = c->password_len;
+        memcpy(s->profile.password, c->password, c->password_len);
         s->profile.ssid.SsidLength = c->ssid_len;
         memcpy(s->profile.ssid.Ssid, c->ssid, c->ssid_len);
         RsnaGetPmk(&s->rsna, s->profile.pmk);
@@ -928,21 +1115,41 @@ void stations_command_bound(const struct w2_command_msg *c, ULONG binding, struc
         append(r, "Connection requested. Use status to follow authentication and IP configuration.\n");
         break;
     case CMD_FORGET:
+        if (!target.SsidLength)
+            target = s->profile.ssid;
+        r->error = profiles(s, PROFILE_FORGET, &target);
+        if (r->error || !same_ssid(&s->profile.ssid, target.Ssid, target.SsidLength))
+            break;
+        /* Removing the current network ends its association. If the user had
+         * already disconnected, keep that choice until the next attachment. */
+        s->want = s->want && s->known.count;
+        s->automatic = s->want;
+        r->error = leave(s);
+        if (r->error && c->version == 1)
+            append(r, "Profile removed. Radio disassociation failed (error %lu).\n", r->error);
+        SecureZeroMemory(&s->profile, sizeof(s->profile));
+        s->saved = FALSE;
+        if (s->want) {
+            s->profile = s->known.items[0];
+            s->saved = TRUE;
+        }
+        s->error = r->error;
+        s->failed_phase = IDLE;
+        s->rejected_message = NULL;
+        change(s, s->want ? RETRY : IDLE);
+        break;
     case CMD_DISCONNECT:
-        s->load_pending = FALSE;
-        s->want = FALSE;
+        if (target.SsidLength && !same_ssid(&s->profile.ssid, target.Ssid, target.SsidLength)) {
+            r->error = ERROR_NOT_FOUND;
+            break;
+        }
+        s->automatic = s->want = FALSE;
         r->error = leave(s);
         s->error = r->error;
         s->failed_phase = IDLE;
         s->rejected_message = NULL;
+        discard_unsaved_key(s);
         change(s, IDLE);
-        if (c->command == CMD_FORGET) {
-            DWORD err = profiles(s, PROFILE_FORGET);
-            if (err && err != ERROR_FILE_NOT_FOUND)
-                r->error = err;
-            SecureZeroMemory(&s->profile, sizeof(s->profile));
-            s->saved = FALSE;
-        }
         break;
     }
 }

@@ -43,7 +43,7 @@ DWORD w2_exchange(void *request, DWORD bytes, struct w2_reply *reply)
 {
     const struct w2_command_msg *msg = request;
     BOOL observe = msg->version == 2 && (msg->command == CMD_SNAPSHOT || msg->command == CMD_NETWORKS);
-    HANDLE pipe = open_service_pipe(observe ? W2_VIEW_PIPE : W2_PIPE);
+    HANDLE pipe = open_service_pipe(msg->command == CMD_SHOW_KEY ? W2_KEY_PIPE : observe ? W2_VIEW_PIPE : W2_PIPE);
     DWORD error = ERROR_SUCCESS, mode = PIPE_READMODE_MESSAGE, n;
     if (pipe == INVALID_HANDLE_VALUE)
         error = GetLastError();

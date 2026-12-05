@@ -8,8 +8,9 @@
 #include "client.h"
 static int usage(void)
 {
-    fputs("Usage: wzc2k [--interface {GUID}] list|scan|status|disconnect|forget\n"
-          "       wzc2k [--interface {GUID}] connect SSID\n",
+    fputs("Usage: wzc2k [--interface {GUID}] list|scan|status|disconnect|profiles\n"
+          "       wzc2k [--interface {GUID}] connect|use|prefer|show-key SSID\n"
+          "       wzc2k [--interface {GUID}] forget [SSID]\n",
           stderr);
     return 2;
 }
@@ -47,7 +48,16 @@ static BOOL password(struct w2_command_msg *m)
 }
 int wmain(int argc, WCHAR **argv)
 {
-    static const WCHAR *commands[] = {L"list", L"scan", L"connect", L"status", L"disconnect", L"forget"};
+    static const WCHAR *const commands[] = {[CMD_LIST] = L"list",
+                                            [CMD_SCAN] = L"scan",
+                                            [CMD_CONNECT] = L"connect",
+                                            [CMD_STATUS] = L"status",
+                                            [CMD_DISCONNECT] = L"disconnect",
+                                            [CMD_FORGET] = L"forget",
+                                            [CMD_RESUME] = L"use",
+                                            [CMD_PROFILES] = L"profiles",
+                                            [CMD_PREFER] = L"prefer",
+                                            [CMD_SHOW_KEY] = L"show-key"};
     struct w2_command_msg m = {.version = 1};
     int pos = 1;
     if (argc > 3 && !_wcsicmp(argv[pos], L"--interface")) {
@@ -57,18 +67,20 @@ int wmain(int argc, WCHAR **argv)
     }
     if (pos >= argc)
         return usage();
-    for (m.command = 0; m.command <= CMD_FORGET; ++m.command)
-        if (!_wcsicmp(argv[pos], commands[m.command]))
+    for (m.command = 0; m.command < ARRAYSIZE(commands); ++m.command)
+        if (commands[m.command] && !_wcsicmp(argv[pos], commands[m.command]))
             break;
-    if (m.command > CMD_FORGET || argc - pos != (m.command == CMD_CONNECT ? 2 : 1))
+    BOOL named = m.command == CMD_CONNECT || m.command == CMD_RESUME || m.command == CMD_PREFER ||
+                 m.command == CMD_SHOW_KEY || (m.command == CMD_FORGET && pos + 1 < argc);
+    if (m.command == ARRAYSIZE(commands) || argc - pos != (named ? 2 : 1))
         return usage();
-    if (m.command == CMD_CONNECT) {
+    if (named) {
         int length =
             WideCharToMultiByte(CP_UTF8, 0, argv[pos + 1], wcslen(argv[pos + 1]), (char *)m.ssid, 32, NULL, NULL);
         if (!length)
             return usage();
         m.ssid_len = length;
-        if (!password(&m)) {
+        if (m.command == CMD_CONNECT && !password(&m)) {
             SecureZeroMemory(&m, sizeof(m));
             fputs("Enter an 8 to 63 character ASCII passphrase at the console.\n", stderr);
             return 1;
@@ -80,6 +92,7 @@ int wmain(int argc, WCHAR **argv)
         r.text[sizeof(r.text) - 1] = 0;
         fputs(r.text, stdout);
         err = r.error;
+        SecureZeroMemory(&r, sizeof(r));
     } else {
         fprintf(stderr, "Cannot communicate with the local wzc2k service (error %lu).\n", err);
         return 1;

@@ -10,7 +10,7 @@ typedef uint8_t BOOLEAN, UCHAR;
 typedef unsigned UINT;
 typedef uint32_t ULONG;
 typedef int32_t LONG;
-typedef uint16_t WCHAR;
+typedef uint16_t WCHAR, USHORT;
 typedef void *NDIS_HANDLE;
 #include "../src/wire.h"
 

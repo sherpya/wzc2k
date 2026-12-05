@@ -127,8 +127,37 @@ def draw_antenna():
     write_icon(OUT / "wireless.ico", [(small, VGA, 4), (large, VGA, 4)])
 
 
+def draw_password_eye():
+    art = (
+        "................",
+        "................",
+        "................",
+        ".....######.....",
+        "...##wwwwww##...",
+        "..#www####www#..",
+        ".#www##ww##www#.",
+        "#wwww##ww##wwww#",
+        ".#www######www#.",
+        "..#www####www#..",
+        "...##wwwwww##...",
+        ".....######.....",
+        "................",
+        "................",
+        "................",
+        "................",
+    )
+    inks = {".": None, "#": 0, "w": 15}
+    pixels = [[inks[pixel] for pixel in row] for row in art]
+    write_icon(OUT / "eye.ico", [(pixels, VGA, 4)])
+    for i in range(2, 14):
+        pixels[15 - i][i] = 0
+        pixels[16 - i][i] = 15
+    write_icon(OUT / "eye-off.ico", [(pixels, VGA, 4)])
+
+
 if __name__ == "__main__":
     draw_antenna()
+    draw_password_eye()
     for bits in (4, 8):
         for state in ("idle", "busy", "error", "signal1", "signal2", "signal3", "signal4"):
             draw(state, bits)

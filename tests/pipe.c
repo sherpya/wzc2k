@@ -11,8 +11,8 @@
 #include "../src/cli.c"
 #undef wmain
 
-static WCHAR name[80], view_name[100];
-static HANDLE server_pipe, view_pipe, stop;
+static WCHAR name[80], view_name[100], key_name[100];
+static HANDLE server_pipe, view_pipe, key_pipe, stop;
 static LONG commands;
 void stations_start(void)
 {
@@ -25,6 +25,10 @@ void stations_tick(void)
 }
 void stations_command_bound(const struct w2_command_msg *request, ULONG binding, struct w2_reply *reply)
 {
+    if (request->command == CMD_SHOW_KEY) {
+        strcpy(reply->text, "test fixture");
+        return;
+    }
     if (request->version == 2) {
         assert(request->command == CMD_SNAPSHOT || request->command == CMD_NETWORKS);
         assert(binding == 0);
@@ -38,7 +42,7 @@ void stations_command_bound(const struct w2_command_msg *request, ULONG binding,
 static DWORD WINAPI server(void *unused)
 {
     (void)unused;
-    return serve(server_pipe, view_pipe, stop);
+    return serve(server_pipe, view_pipe, key_pipe, stop);
 }
 static DWORD WINAPI list(void *unused)
 {
@@ -58,9 +62,9 @@ static DWORD WINAPI list(void *unused)
 }
 /* The observation endpoint can return status but cannot change a profile.
  * The server ACL separately restricts connections to interactive users and administrators. */
-static void observer(ULONG version, ULONG command, DWORD expected)
+static void check_command(const WCHAR *pipe_name, ULONG version, ULONG command, DWORD expected)
 {
-    HANDLE p = open_service_pipe(view_name);
+    HANDLE p = open_service_pipe(pipe_name);
     assert(p != INVALID_HANDLE_VALUE);
     struct w2_gui_request q = {.message = {.version = version, .command = command}};
     struct w2_reply r;
@@ -86,6 +90,11 @@ int main(void)
                                  PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT, 1, sizeof(struct w2_reply),
                                  sizeof(struct w2_gui_request), 1000, NULL);
     assert(view_pipe != INVALID_HANDLE_VALUE);
+    swprintf(key_name, ARRAYSIZE(key_name), L"%ls-key", name);
+    key_pipe = CreateNamedPipeW(key_name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                                PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT, 1, sizeof(struct w2_reply),
+                                sizeof(struct w2_gui_request), 1000, NULL);
+    assert(key_pipe != INVALID_HANDLE_VALUE);
     HANDLE worker = CreateThread(NULL, 0, server, NULL, 0, NULL);
     assert(worker);
     /* A client opens the only instance and never submits a request. Concurrent lists must wait and recover. */
@@ -102,12 +111,14 @@ int main(void)
     CloseHandle(stalled);
     for (unsigned i = 0; i < 10; ++i)
         list(NULL);
-    for (ULONG command = CMD_LIST; command <= CMD_RESUME; ++command) {
+    for (ULONG command = CMD_LIST; command <= CMD_SHOW_KEY; ++command) {
         BOOL allowed = command == CMD_SNAPSHOT || command == CMD_NETWORKS;
-        observer(2, command, allowed ? ERROR_SUCCESS : ERROR_ACCESS_DENIED);
-        if (command <= CMD_FORGET)
-            observer(1, command, ERROR_ACCESS_DENIED);
+        check_command(view_name, 2, command, allowed ? ERROR_SUCCESS : ERROR_ACCESS_DENIED);
+        check_command(view_name, 1, command, ERROR_ACCESS_DENIED);
+        check_command(key_name, 1, command, command == CMD_SHOW_KEY ? ERROR_SUCCESS : ERROR_ACCESS_DENIED);
     }
+    check_command(name, 1, CMD_SHOW_KEY, ERROR_ACCESS_DENIED);
+    check_command(name, 2, CMD_SHOW_KEY, ERROR_ACCESS_DENIED);
     SetEvent(stop);
     assert(WaitForSingleObject(worker, 2000) == WAIT_OBJECT_0);
     DWORD result;
@@ -115,6 +126,7 @@ int main(void)
     CloseHandle(worker);
     CloseHandle(server_pipe);
     CloseHandle(view_pipe);
+    CloseHandle(key_pipe);
     CloseHandle(stop);
     puts("Pipe passed: client timeouts, concurrent lists, observer permissions for both protocol versions and stop.");
     return 0;
