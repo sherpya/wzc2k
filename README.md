@@ -107,8 +107,8 @@ Italian on an Italian desktop and English elsewhere. The menu choice is saved fo
 Command-line output remains in English for scripts.
 
 The **Tray icons** menu defaults to **Classic (16 colors)** for the stock Windows 2000 shell.
-Choose **Extended (256 colors)** for an Explorer configured to display 8-bit tray icons,
-such as the [Windows 2000 SP4 Explorer patch by Dr. Hoiby](https://www.dr-hoiby.com/TrayIconIn256Color/).
+Choose **Extended (256 colors)** if Explorer supports 8-bit tray icons. See
+[Dr. Hoiby's Windows 2000 SP4 Explorer patch (archived)](https://web.archive.org/web/20150311150716/http://www.dr-hoiby.com:80/TrayIconIn256Color/).
 Both sets contain original 16×16 indexed icons and 1-bit transparency masks. The selection applies
 immediately and is saved for the current user.
 
@@ -193,7 +193,7 @@ notices and license identifiers are preserved. The Windows 2000 service, CLI, in
 and protocol driver belong to this project. The two build helpers adapted from brcmfmac-win
 carry the ISC license in `tools/LICENSE`.
 
-[LiberNT RSNA sources](https://github.com/LiberNT/LiberNT/tree/85073c22db1d5e4bb8eda1b4b748a38dc18ea7e1/sdk/lib/drivers/rsna_supplicant)
+[LiberNT repository](https://github.com/LiberNT/LiberNT)
 
 Run `make test-service` with x86-64 MinGW and Wine for an integration replay of
 the production service frame pump. It checks M2 and M4 transmission, the order
