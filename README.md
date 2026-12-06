@@ -132,6 +132,13 @@ MinGW header in the output directory.
 
 ## Validation
 
+On a physical ECS K7S5A running Windows 2000, the Atheros AR9227 PCI adapter
+(`168c:002d`, subsystem `168c:0300`) connected to a WPA2-Personal network from
+the wzc2k tray using TP-Link's TL-WN851ND V1 miniport (`athw.sys` 7.7.0.547).
+With the 3Com Ethernet cable unplugged, one LAN speed test measured **5.38 Mbit/s
+download** and **16.82 Mbit/s upload**. These figures describe that adapter, driver
+and wireless link. After authentication, Windows TCP/IP and the miniport carry the data traffic.
+
 On a physical Compaq Mini 311 running Windows 2000 SP4 x86, the Broadcom BCM4312
 LP-PHY PCIe adapter (`14e4:4315`) used the vendor's `bcmwl5.sys` miniport
 (5.60.350.6). With the scan radio fix, the tester connected, disconnected and
