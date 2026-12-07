@@ -54,7 +54,7 @@ On upgrade, the service drops profiles with missing passphrases or invalid recor
 networks on the same adapter keep their credentials and priority. Reconnect once with the
 passphrase to save a discarded network again. The standalone NDIS 5.0 protocol binds to Ethernet-style wireless
 miniports, passes only Wi-Fi configuration OIDs and EtherType 0x888e frames, and leaves IP traffic
-with the normal Windows TCP/IP stack. XP SP3 x86 supports the same test procedure.
+with the normal Windows TCP/IP stack.
 
 A successful standalone `win2k-scan.exe`
 uses the system NDISUIO protocol. The output of `wzc2k list` shows interfaces bound
@@ -172,7 +172,10 @@ for the dongle, physically reinsert it and compare `ethtool -P` with
 stable MAC, the tester reported that version 0.1.0.4 reconnected automatically
 after a Windows 2000 guest reboot and after USB detach and reattach in VirtualBox.
 
-An isolated Windows XP SP3 x86 desktop installed the protocol and service using
+On Windows XP SP3 x86, the tester used wzc2k to connect with a physical BCM43143 USB adapter
+and the brcmfmac-win 0.1.2.2 miniport from the combined Windows 2000/XP package.
+
+In a separate installation test, an isolated Windows XP SP3 x86 desktop installed the protocol and service using
 the packaged setup executable. SCM reported both Wzc2kIo and Wzc2k running. The CLI
 returned `No bound wireless interfaces.` successfully with no dongle attached.
 Uninstall returned zero and restored WZCSVC to its original manual, stopped state.
